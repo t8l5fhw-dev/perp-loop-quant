@@ -101,6 +101,14 @@ perp-quant run-loop \
   --data-dir ./data/binance_real \
   --campaign-dir ./campaigns/llm_01 \
   --proposer llm --auditor llm
+
+# Or run keyless with a coding agent acting as the researcher (see SKILL.md)
+perp-quant init-campaign --data-dir ./data/binance_real --campaign-dir ./campaigns/agent_01
+perp-quant step-trial --data-dir ./data/binance_real --campaign-dir ./campaigns/agent_01 \
+  --name funding_carry_48 --expr "-cs_rank(ts_mean(funding_rate, 48))" \
+  --hypothesis "Persistent high funding unwinds slowly" \
+  --rationale "Low-turnover carry harvesting survives 2x taker costs" --json-out
+perp-quant finalize-discovery --data-dir ./data/binance_real --campaign-dir ./campaigns/agent_01
 ```
 
 ### 3. Unlock the One-Use Holdout (Irreversible)

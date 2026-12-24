@@ -10,7 +10,11 @@ from rich.console import Console
 from rich.table import Table
 
 from perp_quant.config import load_constitution, load_venue
-from perp_quant.data.ingestors.binance import DEFAULT_BINANCE_UNIVERSE, BinanceFuturesIngestor
+from perp_quant.data.ingestors.binance import (
+    DEFAULT_BINANCE_UNIVERSE,
+    EXTENDED_BINANCE_UNIVERSE,
+    BinanceFuturesIngestor,
+)
 from perp_quant.data.splits import HoldoutAlreadySpentError, StageStore
 from perp_quant.data.synthetic import generate_synthetic_perp_dataset
 from perp_quant.loop.proposer import (
@@ -20,6 +24,7 @@ from perp_quant.loop.proposer import (
     OpenAICompatibleProposer,
 )
 from perp_quant.loop.runner import BoundedResearchLoop, run_one_use_holdout
+from perp_quant.loop.session import AgentCampaignSession
 from perp_quant.nautilus.live_node import build_binance_trading_node, validate_live_setup
 from perp_quant.nautilus.precision_backtest import run_nautilus_precision_backtest
 from perp_quant.nautilus.strategy import CrossSectionalPerpConfig
@@ -68,10 +73,15 @@ def init_synthetic(
 
 @app.command("ingest-binance")
 def ingest_binance(
-    symbols: str = typer.Option(
-        ",".join(DEFAULT_BINANCE_UNIVERSE),
+    symbols: str | None = typer.Option(
+        None,
         "--symbols",
-        help="Comma-separated Binance USD-M perpetual symbols",
+        help="Comma-separated Binance USD-M perpetual symbols (overrides --preset)",
+    ),
+    preset: str = typer.Option(
+        "default",
+        "--preset",
+        help="Universe preset when --symbols is omitted: default (16) or extended (30)",
     ),
     start: str = typer.Option("2024-06", "--start", help="Start month (YYYY-MM)"),
     end: str = typer.Option("2025-11", "--end", help="End month (YYYY-MM)"),
@@ -82,7 +92,14 @@ def ingest_binance(
     max_workers: int = typer.Option(6, "--workers", help="Concurrent download threads"),
 ) -> None:
     """Fetch multi-month Binance USD-M Futures history via Vision archives + paginated REST (no API key)."""
-    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    if symbols:
+        sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    elif preset.lower() == "extended":
+        sym_list = list(EXTENDED_BINANCE_UNIVERSE)
+    elif preset.lower() == "default":
+        sym_list = list(DEFAULT_BINANCE_UNIVERSE)
+    else:
+        raise typer.BadParameter("preset must be 'default' or 'extended'")
     ingestor = BinanceFuturesIngestor()
     console.print(f"Fetching {len(sym_list)} Binance symbols ({start} .. {end}, {interval})...")
     df = ingestor.fetch_history_range(
@@ -304,6 +321,113 @@ def run_watchdog(
     else:
         console.print(f"Starting watchdog for {v} (dry_run={dry_run}, poll={const.watchdog.poll_interval_sec}s)")
         daemon.run_forever()
+
+
+@app.command("init-campaign")
+def init_campaign(
+    data_dir: Path = typer.Option(..., "--data-dir"),
+    campaign_dir: Path = typer.Option(..., "--campaign-dir"),
+    campaign_id: str | None = typer.Option(None, "--campaign-id"),
+) -> None:
+    """Initialize a keyless agent-driven research campaign and emit Discovery-only diagnostics."""
+    const = load_constitution()
+    venue_cfg = load_venue("BINANCE")
+    store = StageStore(data_dir)
+    session = AgentCampaignSession(
+        stage_store=store,
+        campaign_dir=campaign_dir,
+        constitution=const,
+        venue_cfg=venue_cfg,
+        campaign_id=campaign_id,
+    )
+    diag = session.init_campaign()
+    console.print_json(diag.model_dump_json(indent=2))
+
+
+@app.command("step-trial")
+def step_trial(
+    data_dir: Path = typer.Option(..., "--data-dir"),
+    campaign_dir: Path = typer.Option(..., "--campaign-dir"),
+    name: str = typer.Option(..., "--name", help="Short unique factor name"),
+    expr: str = typer.Option(..., "--expr", help="Strictly causal DSL expression"),
+    hypothesis: str = typer.Option(..., "--hypothesis", help="Falsifiable economic hypothesis"),
+    rationale: str = typer.Option(..., "--rationale", help="Market microstructure rationale"),
+    json_out: bool = typer.Option(False, "--json-out", help="Print structured JSON result"),
+) -> None:
+    """Submit a single agent-proposed factor hypothesis strictly against Discovery."""
+    const = load_constitution()
+    venue_cfg = load_venue("BINANCE")
+    store = StageStore(data_dir)
+    session = AgentCampaignSession(
+        stage_store=store,
+        campaign_dir=campaign_dir,
+        constitution=const,
+        venue_cfg=venue_cfg,
+    )
+    result = session.step_trial(
+        name=name,
+        expression=expr,
+        hypothesis=hypothesis,
+        economic_rationale=rationale,
+    )
+    if json_out:
+        console.print_json(result.model_dump_json(indent=2))
+        return
+
+    console.print(
+        f"[bold]{result.status.upper()}[/bold] trial={result.trial_num} "
+        f"name={result.name} remaining={result.remaining_budget}"
+    )
+    if result.reason:
+        console.print(f"Reason: {result.reason}")
+    if result.breaker_reason:
+        console.print(f"[red]Breaker:[/red] {result.breaker_reason}")
+    if result.verdict:
+        m = result.verdict.metrics
+        console.print(
+            f"  Sharpe={m['base_net_sharpe']:.3f} | 2xCostSR={m['elevated_net_sharpe']:.3f} | "
+            f"Beta={m['btc_beta']:.3f} | DSR={m['dsr_prob']:.3f} | "
+            f"Turnover={m['avg_turnover']:.3f} | Funding={m['funding_pnl']:.4f} | Cost={m['cost_total']:.4f}"
+        )
+        if result.verdict.failed_gates:
+            console.print(f"  Failed: {', '.join(result.verdict.failed_gates)}")
+
+
+@app.command("finalize-discovery")
+def finalize_discovery(
+    data_dir: Path = typer.Option(..., "--data-dir"),
+    campaign_dir: Path = typer.Option(..., "--campaign-dir"),
+) -> None:
+    """Close Discovery, compute CSCV/PBO, freeze shortlist, and evaluate Validation (never opens Holdout)."""
+    const = load_constitution()
+    venue_cfg = load_venue("BINANCE")
+    store = StageStore(data_dir)
+    session = AgentCampaignSession(
+        stage_store=store,
+        campaign_dir=campaign_dir,
+        constitution=const,
+        venue_cfg=venue_cfg,
+    )
+    summary = session.finalize_discovery()
+    console.print_json(summary.model_dump_json(indent=2))
+
+
+@app.command("campaign-status")
+def campaign_status(
+    campaign_dir: Path = typer.Option(..., "--campaign-dir"),
+    data_dir: Path = typer.Option(Path("./data/binance_30_24m"), "--data-dir"),
+) -> None:
+    """Verify ledger chain and display current agent campaign status and ExperienceMemory summary."""
+    const = load_constitution()
+    venue_cfg = load_venue("BINANCE")
+    store = StageStore(data_dir)
+    session = AgentCampaignSession(
+        stage_store=store,
+        campaign_dir=campaign_dir,
+        constitution=const,
+        venue_cfg=venue_cfg,
+    )
+    console.print_json(json.dumps(session.get_status(), indent=2))
 
 
 if __name__ == "__main__":

@@ -127,8 +127,8 @@ class FactorASTValidator:
                         raise FactorValidationError(
                             f"AST depth exceeds max_ast_depth={self.max_ast_depth}"
                         )
-                    tokens.append("OP:NEG")
-                    return f"(-{walk(node.operand, depth + 1)})"
+                    tokens.append("OP:neg")
+                    return f"neg({walk(node.operand, depth + 1)})"
                 if isinstance(node.op, ast.UAdd):
                     return walk(node.operand, depth)
                 raise FactorValidationError(f"Disallowed unary operator: {type(node.op).__name__}")
