@@ -1,0 +1,60 @@
+services:
+  research-loop:
+    build: .
+    profiles: ["research"]
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data
+      - ./campaigns:/app/campaigns
+    command:
+      - run-loop
+      - --data-dir
+      - /app/data/binance_real
+      - --campaign-dir
+      - /app/campaigns/latest
+      - --proposer
+      - heuristic
+
+  trading-node:
+    build: .
+    profiles: ["live"]
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - runtime_state:/app/runtime_state
+    command:
+      - run-live
+      - --expr
+      - "-cs_zscore(ts_mean(funding_rate, 6))"
+      - --symbols
+      - BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT
+      - --execution-mode
+      - post_only_ioc
+      - --expected-positions
+      - /app/runtime_state/expected_positions.json
+      - --testnet
+
+  watchdog:
+    build: .
+    profiles: ["live"]
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - runtime_state:/app/runtime_state:ro
+    command:
+      - run-watchdog
+      - --venue
+      - BINANCE
+      - --testnet
+      - --expected-positions
+      - /app/runtime_state/expected_positions.json
+      - --dry-run
+
+volumes:
+  runtime_state:

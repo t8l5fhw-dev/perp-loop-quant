@@ -1,15 +1,54 @@
-"""Integration test executing real NautilusTrader BacktestEngine with CrossSectionalPerpStrategy."""
+"""Integration tests for NautilusTrader BacktestEngine, vol targeting, post_only_ioc, and live TradingNodeConfig."""
 
 from __future__ import annotations
 
+import json
+
+from nautilus_trader.live.config import TradingNodeConfig
+
 from perp_quant.config import load_constitution, load_venue
 from perp_quant.data.synthetic import generate_synthetic_perp_dataset
-from perp_quant.nautilus.live_config import build_binance_live_config, build_hyperliquid_live_config
+from perp_quant.nautilus.live_config import build_binance_trading_node_config
+from perp_quant.nautilus.live_node import validate_live_setup
 from perp_quant.nautilus.precision_backtest import run_nautilus_precision_backtest
-from perp_quant.nautilus.strategy import CrossSectionalPerpConfig, round_sig_figs
+from perp_quant.nautilus.strategy import CrossSectionalPerpConfig
 
 
-def test_nautilus_backtest_engine_executes_and_receives_funding(tmp_path) -> None:
+def test_nautilus_backtest_market_and_expected_positions_export(tmp_path) -> None:
+    store = generate_synthetic_perp_dataset(tmp_path / "data", venue="BINANCE", n_symbols=8, n_bars=600, seed=42)
+    val_panel = store.load_stage("validation")
+    const = load_constitution()
+    venue = load_venue("BINANCE")
+    exp_path = tmp_path / "runtime_state" / "expected_positions.json"
+
+    report = run_nautilus_precision_backtest(
+        panel=val_panel,
+        factor_expression="-cs_zscore(ts_mean(funding_rate, 6))",
+        venue_cfg=venue,
+        constitution=const,
+        initial_capital=100_000.0,
+        max_symbols=6,
+        max_bars=80,
+        execution_mode="market",
+        expected_positions_path=str(exp_path),
+    )
+
+    assert report.status == "ok"
+    assert report.execution_mode == "market"
+    assert report.nautilus_order_count > 0
+    assert report.nautilus_fill_count > 0
+    assert report.funding_updates_received > 0
+    assert report.rebalance_count > 0
+    assert report.final_leverage > 0.0
+    assert report.final_leverage <= const.portfolio.max_gross_leverage + 1e-9
+
+    assert exp_path.exists()
+    data = json.loads(exp_path.read_text(encoding="utf-8"))
+    assert data["venue"] == "BINANCE"
+    assert len(data["positions"]) >= 2
+
+
+def test_nautilus_backtest_post_only_ioc_mode(tmp_path) -> None:
     store = generate_synthetic_perp_dataset(tmp_path / "data", venue="BINANCE", n_symbols=8, n_bars=600, seed=42)
     val_panel = store.load_stage("validation")
     const = load_constitution()
@@ -22,24 +61,27 @@ def test_nautilus_backtest_engine_executes_and_receives_funding(tmp_path) -> Non
         constitution=const,
         initial_capital=100_000.0,
         max_symbols=6,
-        max_bars=80,
+        max_bars=60,
+        execution_mode="post_only_ioc",
     )
-
-    assert report.status == "ok"
+    assert report.execution_mode == "post_only_ioc"
     assert report.nautilus_order_count > 0
-    assert report.nautilus_fill_count > 0
-    assert report.funding_updates_received > 0
     assert report.rebalance_count > 0
 
 
-def test_hyperliquid_sig_figs_and_live_configs() -> None:
-    assert round_sig_figs(12345.67, 5) == 12346.0
-    assert round_sig_figs(0.0123456, 5) == 0.012346
+def test_binance_trading_node_config_builds_valid_instance() -> None:
+    strat_cfg = CrossSectionalPerpConfig(
+        venue="BINANCE",
+        symbols=("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"),
+        factor_expression="-cs_zscore(ts_mean(funding_rate, 6))",
+        execution_mode="post_only_ioc",
+    )
+    node_cfg = build_binance_trading_node_config(strat_cfg, testnet=True)
+    assert isinstance(node_cfg, TradingNodeConfig)
+    assert "BINANCE" in node_cfg.data_clients
+    assert "BINANCE" in node_cfg.exec_clients
+    assert node_cfg.exec_engine.reconciliation is True
 
-    cfg = CrossSectionalPerpConfig(venue="BINANCE", symbols=("BTCUSDT", "ETHUSDT"))
-    bn_cfg = build_binance_live_config(cfg, testnet=True)
-    hl_cfg = build_hyperliquid_live_config(cfg, testnet=True)
-    assert bn_cfg["environment"] == "testnet"
-    assert bn_cfg["reconciliation"] is True
-    assert hl_cfg["environment"] == "testnet"
-    assert hl_cfg["exec_client"]["normalize_prices"] is True
+    summary = validate_live_setup(strat_cfg, testnet=True)
+    assert summary["config_valid"] is True
+    assert summary["environment"] == "testnet"

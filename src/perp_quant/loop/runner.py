@@ -161,16 +161,33 @@ class BoundedResearchLoop:
                 self.ledger.append("BREAKER_TRIPPED", {"trigger": decision.trigger, "reason": decision.reason})
                 break
 
-            proposal = self.proposer.propose(iter_idx, self.memory)
+            try:
+                proposal = self.proposer.propose(iter_idx, self.memory)
+            except Exception as exc:
+                refusals += 1
+                iter_idx += 1
+                err_msg = f"Proposer error: {exc}"
+                attempts.append(AttemptRecord(iter_idx, "propose", "error", err_msg, 0))
+                self.ledger.append("REFUSAL", {"name": "proposer_error", "expr": "", "reason": err_msg})
+                continue
+
             iter_idx += 1
             tokens_used += proposal.tokens_used
 
             # 1. Semantic alignment audit (cannot override numerical gates)
-            audit = self.auditor.audit(proposal)
+            try:
+                audit = self.auditor.audit(proposal)
+            except Exception as exc:
+                refusals += 1
+                err_msg = f"Auditor error: {exc}"
+                attempts.append(AttemptRecord(iter_idx, proposal.expression, "error", err_msg, proposal.tokens_used))
+                self.ledger.append("REFUSAL", {"name": proposal.name, "expr": proposal.expression, "reason": err_msg})
+                continue
+
             tokens_used += audit.tokens_used
             if not audit.aligned:
                 refusals += 1
-                attempts.append(AttemptRecord(iter_idx, proposal.expression, "failure", audit.reason, proposal.tokens_used))
+                attempts.append(AttemptRecord(iter_idx, proposal.expression, "error", audit.reason, proposal.tokens_used))
                 self.ledger.append("REFUSAL", {"name": proposal.name, "expr": proposal.expression, "reason": audit.reason})
                 continue
 
@@ -180,7 +197,7 @@ class BoundedResearchLoop:
             except FactorValidationError as exc:
                 refusals += 1
                 err_msg = str(exc)
-                attempts.append(AttemptRecord(iter_idx, proposal.expression, "failure", err_msg, proposal.tokens_used))
+                attempts.append(AttemptRecord(iter_idx, proposal.expression, "error", err_msg, proposal.tokens_used))
                 self.ledger.append("REFUSAL", {"name": proposal.name, "expr": proposal.expression, "reason": err_msg})
                 continue
 
@@ -188,7 +205,7 @@ class BoundedResearchLoop:
             if vf.ast_hash in seen_hashes:
                 refusals += 1
                 reason = f"Duplicate canonical AST: {vf.canonical_form}"
-                attempts.append(AttemptRecord(iter_idx, proposal.expression, "failure", reason, proposal.tokens_used))
+                attempts.append(AttemptRecord(iter_idx, proposal.expression, "error", reason, proposal.tokens_used))
                 self.ledger.append("REFUSAL", {"name": proposal.name, "expr": proposal.expression, "reason": reason})
                 continue
 
@@ -201,7 +218,7 @@ class BoundedResearchLoop:
             if seen_validated and novelty_dist < self.constitution.dsl.min_ast_novelty_jaccard_dist:
                 refusals += 1
                 reason = f"Near-duplicate AST novelty={novelty_dist:.3f} < {self.constitution.dsl.min_ast_novelty_jaccard_dist:.3f}"
-                attempts.append(AttemptRecord(iter_idx, proposal.expression, "failure", reason, proposal.tokens_used))
+                attempts.append(AttemptRecord(iter_idx, proposal.expression, "error", reason, proposal.tokens_used))
                 self.ledger.append("REFUSAL", {"name": proposal.name, "expr": proposal.expression, "reason": reason})
                 continue
 
@@ -283,7 +300,7 @@ class BoundedResearchLoop:
                     AttemptRecord(
                         iter_idx,
                         vf.canonical_form,
-                        "failure",
+                        "refuted",
                         "; ".join(verdict.failed_gates),
                         proposal.tokens_used,
                     )

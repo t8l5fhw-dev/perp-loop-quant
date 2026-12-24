@@ -1,16 +1,20 @@
-"""Factor proposal generators (offline heuristic evolution & OpenAI-compatible LLM) and semantic auditor."""
+"""Factor proposal generators (heuristic + evolutionary mutation, OpenAI-compatible LLM) and independent semantic auditor."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Protocol
 
 import httpx
 from pydantic import BaseModel
 
 from perp_quant.dsl.operators import ALLOWED_FIELDS, OPERATOR_REGISTRY
+from perp_quant.dsl.validator import FactorASTValidator, FactorValidationError
 from perp_quant.loop.experience import ExperienceMemory
+
+MUTATION_WINDOWS = (4, 6, 8, 12, 18, 24, 36)
 
 
 class FactorProposal(BaseModel):
@@ -35,23 +39,38 @@ class SemanticAuditorProtocol(Protocol):
     def audit(self, proposal: FactorProposal) -> SemanticAuditResult: ...
 
 
+def _extract_json_object(text: str) -> dict:
+    """Robustly parse JSON object even if wrapped in markdown code fences."""
+    s = text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", s, flags=re.DOTALL)
+    if fence:
+        s = fence.group(1)
+    else:
+        start = s.find("{")
+        end = s.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            s = s[start : end + 1]
+    return json.loads(s)
+
+
 class HeuristicEvolutionProposer:
-    """Offline domain-grounded proposer covering crypto perpetual hypotheses (including traps & real alpha)."""
+    """Offline domain-grounded proposer with 25 diverse crypto perp hypotheses + AST mutation."""
 
     def __init__(self, seed: int = 42):
         self.seed = seed
+        self._validator = FactorASTValidator()
         self._bank: list[FactorProposal] = [
-            FactorProposal(
-                name="naive_momentum_24h",
-                expression="cs_zscore(ts_ret(close, 6))",
-                hypothesis="Cross-sectional winners over 24h continue outperforming",
-                economic_rationale="Classic trend-following continuation across liquid perps",
-            ),
             FactorProposal(
                 name="funding_carry_reversal_6",
                 expression="-cs_zscore(ts_mean(funding_rate, 6))",
                 hypothesis="High smoothed funding rate indicates crowded longs prone to unwind",
                 economic_rationale="Earn positive carry while fading overcrowded perpetual positioning",
+            ),
+            FactorProposal(
+                name="naive_momentum_24h",
+                expression="cs_zscore(ts_ret(close, 6))",
+                hypothesis="Cross-sectional winners over 24h continue outperforming",
+                economic_rationale="Classic trend-following continuation across liquid perps",
             ),
             FactorProposal(
                 name="funding_plus_idio_rev",
@@ -161,11 +180,85 @@ class HeuristicEvolutionProposer:
                 hypothesis="Winsorized short-window funding carry reversal",
                 economic_rationale="Caps outlier funding spikes to stabilize weights",
             ),
+            FactorProposal(
+                name="range_expansion_rev",
+                expression="neg(cs_zscore(safe_div(sub(high, low), close)))",
+                hypothesis="High intraday realized range signals short-term panic overpricing",
+                economic_rationale="Short volatility dispersion across high-beta perpetuals",
+            ),
+            FactorProposal(
+                name="funding_ts_rank_18",
+                expression="neg(cs_rank(ts_rank(funding_rate, 18)))",
+                hypothesis="Assets at the top of their own 3-day funding range mean-revert",
+                economic_rationale="Self-normalized carry rank mitigates persistent coin-level skew",
+            ),
+            FactorProposal(
+                name="vol_scaled_momentum_14d",
+                expression="cs_zscore(safe_div(ts_ret(close, 42), ts_std(ret_1, 42)))",
+                hypothesis="1-week risk-adjusted relative momentum persists after short-term reversion",
+                economic_rationale="Sharpe-like trend sorting avoids lottery-style high-vol spikes",
+            ),
+            FactorProposal(
+                name="volume_trend_mom",
+                expression="cs_rank(ts_corr(close, quote_volume, 18))",
+                hypothesis="Rising prices confirmed by expanding quote volume show durable inflows",
+                economic_rationale="Volume-price confirmation differentiates accumulation from thin wicks",
+            ),
+            FactorProposal(
+                name="close_location_value",
+                expression="neg(cs_zscore(ts_mean(safe_div(sub(close, low), add(sub(high, low), 0.0001)), 6)))",
+                hypothesis="Persistent closes near bar highs attract mean-reverting profit-taking",
+                economic_rationale="Microstructure close-location exhaustion signal",
+            ),
         ]
 
+    def _mutate_expression(self, expr: str, target_window: int) -> str | None:
+        replaced = re.sub(r"\b(\d+)\b", str(target_window), expr, count=1)
+        if replaced == expr:
+            return None
+        try:
+            self._validator.validate(replaced)
+            return replaced
+        except FactorValidationError:
+            return None
+
     def propose(self, iteration: int, memory: ExperienceMemory) -> FactorProposal:
-        idx = iteration % len(self._bank)
-        return self._bank[idx]
+        seen = memory.seen_hashes()
+
+        # Pass 1: iterate through base bank skipping already-evaluated canonical ASTs
+        if iteration < len(self._bank):
+            return self._bank[iteration]
+
+        # Pass 2: mutate promising priors first (if any), then base bank expressions across window grid
+        seed_pool: list[tuple[str, str, str]] = [
+            (p.name, p.expression, p.hypothesis) for p in memory.promising_priors
+        ]
+        seed_pool.extend((b.name, b.expression, b.hypothesis) for b in self._bank)
+
+        offset = iteration - len(self._bank)
+        candidates: list[FactorProposal] = []
+        for s_name, s_expr, s_hyp in seed_pool:
+            for w in MUTATION_WINDOWS:
+                mut = self._mutate_expression(s_expr, w)
+                if mut is None:
+                    continue
+                try:
+                    vf = self._validator.validate(mut)
+                except FactorValidationError:
+                    continue
+                if vf.ast_hash in seen:
+                    continue
+                candidates.append(
+                    FactorProposal(
+                        name=f"{s_name}_mut_w{w}",
+                        expression=mut,
+                        hypothesis=f"Window-mutated variant (w={w}): {s_hyp}",
+                        economic_rationale="Evolutionary neighborhood search around domain hypothesis",
+                    )
+                )
+        if candidates:
+            return candidates[offset % len(candidates)]
+        return self._bank[iteration % len(self._bank)]
 
 
 class OpenAICompatibleProposer:
@@ -192,13 +285,17 @@ class OpenAICompatibleProposer:
         fields = sorted(ALLOWED_FIELDS)
         summary = json.dumps(memory.compact_summary(), ensure_ascii=False)
         system_msg = (
-            "You are a quantitative researcher designing strictly causal cross-sectional crypto perpetual "
-            "futures alpha factors. Respond ONLY with a valid JSON object matching keys: "
+            "You are a quantitative researcher designing strictly causal cross-sectional Binance USD-M "
+            "perpetual futures alpha factors. Respond ONLY with a valid JSON object matching keys: "
             '{"name": str, "expression": str, "hypothesis": str, "economic_rationale": str}. '
             f"Allowed fields: {fields}. Allowed operators: {ops}. "
-            "Rules: no Python attributes, subscripts, imports, or negative lags; window>=2, lag>=1."
+            "Rules: no Python attributes, subscripts, imports, or negative lags; window in [2, 180], lag in [1, 180]. "
+            "Avoid repeating or trivially tweaking expressions listed in refuted_constraints."
         )
-        user_msg = f"Iteration {iteration}. Prior experience memory:\n{summary}\nPropose one novel hypothesis."
+        user_msg = (
+            f"Iteration {iteration}. Prior experience memory (promising priors & refuted gate failures):\n"
+            f"{summary}\nPropose one novel, economically motivated factor hypothesis."
+        )
         with httpx.Client(timeout=self.timeout) as client:
             resp = client.post(
                 f"{self.base_url}/chat/completions",
@@ -218,7 +315,7 @@ class OpenAICompatibleProposer:
 
         content = data["choices"][0]["message"]["content"]
         tokens = int(data.get("usage", {}).get("total_tokens", 0))
-        parsed = json.loads(content)
+        parsed = _extract_json_object(content)
         return FactorProposal(
             name=str(parsed["name"]),
             expression=str(parsed["expression"]),
@@ -237,3 +334,71 @@ class MockSemanticAuditor:
                 aligned=False, reason="Missing economic hypothesis or rationale."
             )
         return SemanticAuditResult(aligned=True, reason="ok")
+
+
+class LLMSemanticAuditor:
+    """Independent maker/checker semantic auditor isolated from proposer reasoning.
+
+    Reads AUDITOR_API_KEY / AUDITOR_BASE_URL / AUDITOR_MODEL (falling back to OPENAI_API_KEY / LLM_*).
+    Audits hypothesis-to-expression alignment ONLY — NEVER overrides deterministic statistical gates.
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
+        timeout: float = 30.0,
+    ):
+        self.api_key = api_key or os.environ.get("AUDITOR_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
+        self.base_url = (
+            base_url
+            or os.environ.get("AUDITOR_BASE_URL")
+            or os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
+        ).rstrip("/")
+        self.model = model or os.environ.get("AUDITOR_MODEL") or os.environ.get("LLM_MODEL", "gpt-4o-mini")
+        self.timeout = timeout
+        if not self.api_key:
+            raise ValueError(
+                "LLMSemanticAuditor requires AUDITOR_API_KEY or OPENAI_API_KEY env var."
+            )
+
+    def audit(self, proposal: FactorProposal) -> SemanticAuditResult:
+        # Context isolation: pass ONLY the structured artifact, never any proposer chain-of-thought
+        payload = {
+            "name": proposal.name,
+            "expression": proposal.expression,
+            "hypothesis": proposal.hypothesis,
+            "economic_rationale": proposal.economic_rationale,
+        }
+        system_msg = (
+            "You are an independent quantitative factor auditor. Check strictly whether the DSL "
+            "expression semantically matches its stated economic hypothesis (e.g. sign direction, "
+            "referenced fields, no nonsense combinations). Respond ONLY with JSON: "
+            '{"aligned": bool, "reason": str}.'
+        )
+        with httpx.Client(timeout=self.timeout) as client:
+            resp = client.post(
+                f"{self.base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "model": self.model,
+                    "temperature": 0.0,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": system_msg},
+                        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                    ],
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+        content = data["choices"][0]["message"]["content"]
+        tokens = int(data.get("usage", {}).get("total_tokens", 0))
+        parsed = _extract_json_object(content)
+        return SemanticAuditResult(
+            aligned=bool(parsed.get("aligned", False)),
+            reason=str(parsed.get("reason", "no reason provided")),
+            tokens_used=tokens,
+        )

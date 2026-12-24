@@ -20,6 +20,7 @@ build/
 # Runtime data & outputs (anchored to repo root so src/perp_quant/data/ is kept)
 /data/
 /campaigns/
+/runtime_state/
 /watchdog_state.json
 *.parquet
 *.log

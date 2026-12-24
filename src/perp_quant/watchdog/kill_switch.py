@@ -172,80 +172,6 @@ class BinanceFuturesWatchdogClient:
         return True
 
 
-class HyperliquidWatchdogClient:
-    """Minimal direct REST client for Hyperliquid Perpetuals independent of NautilusTrader."""
-
-    def __init__(
-        self,
-        account_address: str | None = None,
-        testnet: bool = True,
-        timeout: float = 10.0,
-    ):
-        self.account_address = account_address or os.environ.get("HYPERLIQUID_ACCOUNT_ADDRESS", "")
-        self.info_url = (
-            "https://api.hyperliquid-testnet.xyz/info" if testnet else "https://api.hyperliquid.xyz/info"
-        )
-        self.timeout = timeout
-        self._peak_equity = 0.0
-        self._day_start_equity = 0.0
-
-    def _post_info(self, payload: dict[str, Any]) -> Any:
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(self.info_url, json=payload)
-            resp.raise_for_status()
-            return resp.json()
-
-    def fetch_account(self) -> AccountSnapshot:
-        if not self.account_address:
-            raise RuntimeError("HYPERLIQUID_ACCOUNT_ADDRESS must be set.")
-        state = self._post_info({"type": "clearinghouseState", "user": self.account_address})
-        margin_summary = state.get("marginSummary", {})
-        equity = float(margin_summary.get("accountValue", 0.0))
-        maint = float(state.get("crossMaintenanceMarginUsed", 0.0))
-        margin_ratio = 1.0 if equity <= 0 and maint <= 0 else max(0.0, 1.0 - (maint / max(equity, 1e-9)))
-        if self._day_start_equity <= 0:
-            self._day_start_equity = equity
-        self._peak_equity = max(self._peak_equity, equity)
-        return AccountSnapshot(
-            equity=equity,
-            day_start_equity=self._day_start_equity,
-            peak_equity=self._peak_equity,
-            margin_ratio=margin_ratio,
-        )
-
-    def fetch_positions(self) -> list[PositionSnapshot]:
-        state = self._post_info({"type": "clearinghouseState", "user": self.account_address})
-        out: list[PositionSnapshot] = []
-        for item in state.get("assetPositions", []):
-            pos = item.get("position", {})
-            qty = float(pos.get("szi", 0.0))
-            if abs(qty) > 0:
-                val = abs(float(pos.get("positionValue", 0.0)))
-                out.append(PositionSnapshot(symbol=pos.get("coin", ""), qty=qty, notional_usd=val))
-        return out
-
-    def fetch_funding_rates(self) -> dict[str, float]:
-        meta_ctx = self._post_info({"type": "metaAndAssetCtxs"})
-        out: dict[str, float] = {}
-        if isinstance(meta_ctx, list) and len(meta_ctx) == 2:
-            for asset, ctx in zip(meta_ctx[0].get("universe", []), meta_ctx[1]):
-                out[asset["name"]] = float(ctx.get("funding", 0.0) or 0.0)
-        return out
-
-    def cancel_all_orders(self) -> bool:
-        # Signed L1 action requires EIP-712 signer; emit explicit safety error if called unconfigured
-        raise NotImplementedError(
-            "Hyperliquid L1 signed cancel_all_orders requires EIP-712 wallet integration; "
-            "use NautilusTrader Hyperliquid adapter or configure signed executor webhook."
-        )
-
-    def close_position_reduce_only(self, symbol: str, qty: float) -> bool:
-        raise NotImplementedError(
-            "Hyperliquid L1 signed reduce-only close requires EIP-712 wallet integration; "
-            "use NautilusTrader Hyperliquid adapter or configure signed executor webhook."
-        )
-
-
 class KillSwitchDaemon:
     """Iron-clad deterministic risk monitor that cancels & flattens positions on hard breaches."""
 
@@ -254,26 +180,61 @@ class KillSwitchDaemon:
         venue_client: WatchdogVenueClient,
         config: WatchdogConfig,
         state_path: Path | str | None = None,
+        expected_positions_path: Path | str | None = None,
         webhook_url: str | None = None,
+        telegram_bot_token: str | None = None,
+        telegram_chat_id: str | None = None,
         dry_run: bool = False,
     ):
         self.client = venue_client
         self.cfg = config
         self.state_path = Path(state_path) if state_path else None
+        self.expected_positions_path = Path(expected_positions_path) if expected_positions_path else None
         self.webhook_url = webhook_url or os.environ.get("WATCHDOG_WEBHOOK_URL")
+        self.telegram_bot_token = telegram_bot_token or os.environ.get("TELEGRAM_BOT_TOKEN")
+        self.telegram_chat_id = telegram_chat_id or os.environ.get("TELEGRAM_CHAT_ID")
         self.dry_run = dry_run
         self.history: list[KillSwitchAction] = []
 
-    def _notify(self, action: KillSwitchAction) -> None:
-        if not self.webhook_url:
-            return
+    def _load_expected_positions(self) -> dict[str, float] | None:
+        if self.expected_positions_path is None or not self.expected_positions_path.exists():
+            return None
         try:
-            with httpx.Client(timeout=5.0) as client:
-                client.post(self.webhook_url, json=action.model_dump())
+            data = json.loads(self.expected_positions_path.read_text(encoding="utf-8"))
+            pos = data.get("positions", data) if isinstance(data, dict) else None
+            if isinstance(pos, dict):
+                return {str(k): float(v) for k, v in pos.items()}
         except Exception:
-            pass
+            return None
+        return None
 
-    def _persist_state(self, account: AccountSnapshot, positions: list[PositionSnapshot], actions: list[KillSwitchAction]) -> None:
+    def _notify(self, action: KillSwitchAction) -> None:
+        if self.webhook_url:
+            try:
+                with httpx.Client(timeout=5.0) as client:
+                    client.post(self.webhook_url, json=action.model_dump())
+            except Exception:
+                pass
+        if self.telegram_bot_token and self.telegram_chat_id:
+            msg = (
+                f"[{action.severity.upper()}] perp-loop-quant KillSwitch\n"
+                f"Trigger: {action.trigger}\n"
+                f"Detail: {action.detail}\n"
+                f"Action: {action.action_taken}"
+            )
+            try:
+                url = f"https://api.telegram.org/bot{self.telegram_bot_token}/sendMessage"
+                with httpx.Client(timeout=5.0) as client:
+                    client.post(url, json={"chat_id": self.telegram_chat_id, "text": msg})
+            except Exception:
+                pass
+
+    def _persist_state(
+        self,
+        account: AccountSnapshot,
+        positions: list[PositionSnapshot],
+        actions: list[KillSwitchAction],
+    ) -> None:
         if not self.state_path:
             return
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -314,6 +275,7 @@ class KillSwitchDaemon:
         account = self.client.fetch_account()
         positions = self.client.fetch_positions()
         funding_rates = self.client.fetch_funding_rates()
+        expected = expected_positions if expected_positions is not None else self._load_expected_positions()
 
         actions: list[KillSwitchAction] = []
         breaches: list[tuple[str, str]] = []
@@ -350,11 +312,11 @@ class KillSwitchDaemon:
                 )
 
         # 4. Position reconciliation drift check
-        if expected_positions is not None:
+        if expected is not None:
             actual_map = {p.symbol: p.qty for p in positions}
-            all_syms = set(actual_map) | set(expected_positions)
+            all_syms = set(actual_map) | set(expected)
             for sym in sorted(all_syms):
-                exp_q = float(expected_positions.get(sym, 0.0))
+                exp_q = float(expected.get(sym, 0.0))
                 act_q = float(actual_map.get(sym, 0.0))
                 denom = max(abs(exp_q), abs(act_q), 1e-9)
                 drift = abs(act_q - exp_q) / denom

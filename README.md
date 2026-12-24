@@ -1,84 +1,188 @@
 # perp-loop-quant
 
-面向 **加密永续合约（Binance USD-M Futures & Hyperliquid）横截面市场中性多空因子** 的 **双速有界自主进化量化交易框架**（End-to-End MVP）。
+A **dual-loop bounded evolutionary quantitative trading framework** built for **Binance USD-M Perpetual Futures** cross-sectional market-neutral long/short factors.
 
-本框架摒弃“让 LLM 在线直接吐信号 + 第二个 LLM 审回测 + 亏损直接往 `SKILL.md` 加死规矩”的脆弱做法，融合了：
-- **Loop Engineering 外壳**：哈希链不可篡改账本（Trial Ledger）、确定性死循环熔断器（Circuit Breaker）、防状态腐化结构化经验库（Experience Memory）、`dot=True` 静态路径门禁（`gate.yaml`）。
-- **防泄漏诚实统计裁判**：受限因果 DSL（结构性杜绝未来函数）、PIT 动态流动性池、精确资金费率结算、Mark Price 强平检查、2× 成本压力测试、BTC Beta 剥离与残差 Bootstrap 下界、多行情切片稳定性、Deflated Sharpe Ratio (DSR)、CSCV/PBO 以及 **原子收据锁死的一次性 Holdout**。
-- **双引擎零偏移实盘闭环**：Polars/NumPy 向量化研发初筛 + **NautilusTrader (Rust 原生内核)** 事件驱动精测与实盘桥接 + **独立进程 Kill Switch 熔断守护进程** + **实盘衰减监控（DriftMonitor）自动派发新研发 Ticket**。
+Instead of letting an LLM emit live trades, grading backtests with another LLM, or blindly appending rules to a prompt file after every loss, `perp-loop-quant` separates **autonomous offline research (slow loop)** from **deterministic execution & risk control (fast loop)**:
+
+- **Loop Engineering Shell**: tamper-evident hash-chained trial ledger (`ledger.jsonl`), deterministic circuit breaker separating operational errors from scientific refutations, pruned structured experience memory (`experience.json`), and dotfile-aware static path gate (`gate.yaml`).
+- **Leakage-Safe Honest Evaluation**: strictly causal DSL (no negative lags, subscripts, attributes, or imports), canonical AST deduplication & novelty check, PIT universe alignment (pre-listing/delisted symbols stay masked as `is_listed=False`), exact 8h funding settlement, mark-price liquidation checks, 2× cost stress test, BTC-beta neutralization & residual bootstrap lower bound, regime concentration cap, Deflated Sharpe Ratio (DSR), CSCV/PBO, and an **atomic receipt-locked one-use holdout**.
+- **Parity-Driven Live Execution & Risk**: shared causal DSL between the vectorized research engine and **NautilusTrader (Rust core)** event-driven execution (`market` or `post_only_ioc` mode, rolling volatility-targeted leverage, `TradingNode` testnet/live builder), paired with an **independent REST Kill Switch daemon** (reconciling `expected_positions.json` with Telegram/webhook alerts) and a **DriftMonitor** that retires decayed strategies and emits new R&D tickets.
+
+> **Venue Scope**: Currently focused exclusively on **Binance USD-M Perpetual Futures**. Hyperliquid integration is intentionally deferred to the roadmap.
 
 ---
 
-## 快速上手（离线完整跑通）
+## Architecture
+
+```mermaid
+flowchart TD
+    subgraph Outer["Human Architect (Outer Loop)"]
+        Const["Read-only constitution.yaml & gate.yaml"]
+        Approve["Human promotion sign-off"]
+    end
+
+    subgraph SlowLoop["Slow Loop: Bounded R&D (Hours / Days)"]
+        Data["Binance Vision Archives + Paginated REST (PIT aligned)"]
+        Prop["Proposer (Heuristic+Mutation or LLM)"]
+        Audit["Isolated Semantic Auditor (Optional LLM)"]
+        AST["Causal DSL Validator + Novelty Dedup"]
+        Vec["Vectorized Perp Engine (Funding + Mark Liq + 2x Cost)"]
+        Ledger["Hash-Chained Trial Ledger (DSR / CSCV PBO)"]
+        Gates["Absolute Conjunction Gates (Discovery -> Shortlist -> Validation)"]
+        Holdout["One-Use Holdout (Atomic fsync Receipt)"]
+        Mem["Structured Experience Memory (Pruned)"]
+
+        Data --> Vec
+        Prop --> Audit --> AST --> Vec --> Ledger --> Gates
+        Gates -- "Refuted / Prior" --> Mem
+        Mem -. "Context" .-> Prop
+        Gates -- "Shortlist <= 3" --> Holdout
+    end
+
+    subgraph FastLoop["Fast Loop: Zero-LLM Deterministic Live"]
+        NT["NautilusTrader TradingNode (CrossSectionalPerpStrategy)"]
+        State["Atomic expected_positions.json"]
+        WD["Standalone KillSwitchDaemon (Direct Binance REST)"]
+        Drift["DriftMonitor -> ResearchCampaignTicket"]
+
+        NT --> State --> WD
+        NT --> Drift
+    end
+
+    Const --> AST
+    Const --> Gates
+    Const --> WD
+    Holdout -- "research_only finding" --> Approve --> NT
+    Drift -. "RETIRE ticket" .-> Prop
+```
+
+---
+
+## Quickstart
 
 ```bash
-cd /home/antigravity/perp-loop-quant
+cd perp-loop-quant
+uv venv .venv --python 3.12
+uv pip install --python .venv/bin/python -e ".[dev]"
 source .venv/bin/activate
-
-# 1. 生成包含熊市/震荡/牛市多周期、资金费率与植入真实横截面 Alpha 的合成永续合约数据
-perp-quant init-synthetic --out ./data/binance_synth --venue BINANCE
-
-# 2. 运行有界自主研发慢循环（Discovery -> Shortlist -> Validation，停在 holdout_ready）
-perp-quant run-loop --data-dir ./data/binance_synth --campaign-dir ./campaigns/demo --venue BINANCE --proposer heuristic
-
-# 3. 显式一次性解锁 Holdout（原子 fsync 写入收据，二次调用将被永久拒绝）
-perp-quant unlock-holdout --data-dir ./data/binance_synth --campaign-dir ./campaigns/demo --venue BINANCE
-
-# 4. 用真实 NautilusTrader BacktestEngine 对候选因子做事件驱动精测与 FundingRateUpdate 校验
-perp-quant nautilus-verify --data-dir ./data/binance_synth --split validation \
-  --expr "-cs_zscore(ts_mean(funding_rate, 6))" --venue BINANCE
-
-# 5. 运行独立风控熔断守护进程（干跑单次巡检）
-perp-quant run-watchdog --venue MOCK --dry-run --once
 ```
 
----
+### 1. Fetch Real Multi-Month Binance USD-M Futures Data (No API Key Required)
 
-## 接入真实 LLM 提案者与公共行情
+Uses monthly **Binance Vision** archives with resumable local disk caching plus optional paginated REST tail:
 
-1. **拉取 Binance / Hyperliquid 公共永续合约数据（无需 API Key）**：
 ```bash
-perp-quant ingest --venue BINANCE --symbols BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT --interval 4h --out ./data/binance_live
-perp-quant ingest --venue HYPERLIQUID --symbols BTCUSDT,ETHUSDT,SOLUSDT --interval 4h --out ./data/hl_live
+perp-quant ingest-binance \
+  --symbols BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,AVAXUSDT,LINKUSDT,SUIUSDT,LTCUSDT,AAVEUSDT \
+  --start 2024-06 --end 2025-11 --interval 4h \
+  --out ./data/binance_real --cache-dir ./data/.cache
 ```
 
-2. **使用 OpenAI 兼容 LLM 驱动研发循环**：
+Or generate a fast offline synthetic multi-regime dataset with planted cross-sectional alpha:
+
 ```bash
+perp-quant init-synthetic --out ./data/binance_synth
+```
+
+### 2. Run the Bounded Research Loop
+
+```bash
+# Offline deterministic evolutionary proposer (25 hypotheses + AST window mutation)
+perp-quant run-loop \
+  --data-dir ./data/binance_real \
+  --campaign-dir ./campaigns/demo \
+  --proposer heuristic --auditor mock
+
+# Or connect an OpenAI-compatible LLM proposer & isolated semantic auditor
 export OPENAI_API_KEY="your-key"
-export LLM_BASE_URL="https://api.openai.com/v1"   # 可替换为任意兼容端点
+export LLM_BASE_URL="https://api.openai.com/v1"
 export LLM_MODEL="gpt-4o-mini"
-perp-quant run-loop --data-dir ./data/binance_live --campaign-dir ./campaigns/llm_run --venue BINANCE --proposer llm
+perp-quant run-loop \
+  --data-dir ./data/binance_real \
+  --campaign-dir ./campaigns/llm_01 \
+  --proposer llm --auditor llm
 ```
 
-3. **实盘风控守护进程（默认 testnet，凭证仅从环境变量读取）**：
-- Binance Futures：`BINANCE_FUTURES_API_KEY`, `BINANCE_FUTURES_API_SECRET`
-- Hyperliquid：`HYPERLIQUID_PRIVATE_KEY`, `HYPERLIQUID_ACCOUNT_ADDRESS`
-- 可选告警 Webhook：`WATCHDOG_WEBHOOK_URL`
+### 3. Unlock the One-Use Holdout (Irreversible)
+
+```bash
+perp-quant unlock-holdout \
+  --data-dir ./data/binance_real \
+  --campaign-dir ./campaigns/demo
+```
+
+Running this a second time for the same campaign fails closed with `HoldoutAlreadySpentError`.
+
+### 4. Precision Verification via NautilusTrader `BacktestEngine`
+
+```bash
+perp-quant nautilus-verify \
+  --data-dir ./data/binance_real \
+  --split validation \
+  --expr "-cs_zscore(ts_mean(funding_rate, 6))" \
+  --execution-mode market \
+  --expected-positions ./runtime_state/expected_positions.json
+```
+
+### 5. Validate Live `TradingNodeConfig` & Standalone Watchdog
+
+```bash
+# Dry-run config validation (default: testnet=True)
+perp-quant run-live \
+  --expr "-cs_zscore(ts_mean(funding_rate, 6))" \
+  --symbols BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT \
+  --testnet --validate-only
+
+# Standalone Kill Switch check (mock dry-run)
+perp-quant run-watchdog \
+  --venue MOCK --dry-run --once \
+  --expected-positions ./runtime_state/expected_positions.json
+```
 
 ---
 
-## 目录结构
+## Docker Deployment
+
+Copy `.env.example` to `.env`, fill in your Binance Testnet keys and alert webhooks, then:
+
+```bash
+docker compose --profile live up -d trading-node watchdog
+```
+
+The `trading-node` writes `expected_positions.json` into a shared volume mounted read-only by the independent `watchdog` container.
+
+---
+
+## Repository Layout
 
 ```text
 config/
-  constitution.yaml          # 只读外循环宪法与门限契约
-  gate.yaml                  # 静态路径禁用/白名单（dot=True）
+  constitution.yaml          # Read-only outer-loop contract & hard gates
+  gate.yaml                  # Static path denylist/allowlist (dot=True)
   venues/binance_futures.yaml
-  venues/hyperliquid.yaml
 src/perp_quant/
-  config.py                  # Pydantic 配置模型 + 哈希 + 路径门禁
-  data/                      # PerpPanel, StageStore(一次性Holdout), 合成数据, Binance/HL 采集器
-  dsl/                       # 严格因果算子注册表 + AST 安全验证与去重
-  backtest/                  # 向量化永续引擎 + DSR/PBO/Bootstrap/Beta/Regime + 硬门限
-  loop/                      # 哈希链账本 + 熔断器 + 经验库 + 提案者 + 研发循环编排
-  nautilus/                  # NautilusTrader 策略 + BacktestEngine 精测 + 实盘配置构建
-  watchdog/                  # 独立 REST Kill Switch 守护进程 + DriftMonitor
-  cli.py                     # 统一 Typer CLI
-tests/                       # 6 套完整自动化测试
+  config.py                  # Pydantic config models, contract hashing & path gate
+  data/                      # PerpPanel, StageStore (one-use holdout), synthetic gen, Binance ingestor
+  dsl/                       # Strictly causal operator registry & safe AST validator
+  backtest/                  # Vectorized perp engine, DSR/PBO/Bootstrap/Beta/Regime & gates
+  loop/                      # Hash-chained ledger, circuit breaker, experience memory, proposer, runner
+  nautilus/                  # CrossSectionalPerpStrategy, BacktestEngine verifier, TradingNode builder
+  watchdog/                  # Independent Binance REST KillSwitchDaemon & DriftMonitor
+  cli.py                     # Unified Typer CLI
+tests/                       # 7 offline pytest suites
 ```
 
-## 运行测试
+---
+
+## Tests
 
 ```bash
 pytest -v
 ```
+
+---
+
+## Roadmap
+
+- **Current**: Binance USD-M Perpetual Futures (Vision archives + paginated REST, bounded R&D loop, NautilusTrader parity & testnet stack, standalone REST watchdog, Docker & CI).
+- **Deferred**: Hyperliquid perpetual adapter & EIP-712 signed watchdog executor.

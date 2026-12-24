@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "perp-loop-quant"
 version = "0.1.0"
-description = "Dual-loop bounded evolutionary quantitative trading framework for crypto perpetual futures (Binance Futures & Hyperliquid) with NautilusTrader bridge and standalone watchdog."
+description = "Dual-loop bounded evolutionary quantitative trading framework for Binance USD-M Perpetual Futures with NautilusTrader bridge and standalone watchdog."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

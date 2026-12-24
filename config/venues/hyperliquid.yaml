@@ -1,7 +1,0 @@
-name: "HYPERLIQUID"
-funding_interval_hours: 1
-maker_fee_bps: 1.0
-taker_fee_bps: 3.5
-slippage_bps: 4.0
-maintenance_margin_rate: 0.01
-price_sig_figs: 5

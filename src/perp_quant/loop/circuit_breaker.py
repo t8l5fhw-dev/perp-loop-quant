@@ -1,4 +1,4 @@
-"""Deterministic loop circuit breaker with error-signature normalization & trigram Jaccard similarity."""
+"""Deterministic loop circuit breaker distinguishing operational errors from scientific refutations."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Literal
 class AttemptRecord:
     iteration: int
     action: str
-    outcome: Literal["success", "failure", "noop"]
+    outcome: Literal["success", "refuted", "error", "noop"]
     error: str | None = None
     tokens_used: int = 0
 
@@ -28,17 +28,11 @@ def normalize_error_signature(err: str | None) -> str:
     if not err:
         return ""
     s = err.strip()
-    # ISO timestamps
     s = re.sub(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?", "<ts>", s)
-    # Hex addresses
     s = re.sub(r"0x[0-9a-fA-F]+", "<addr>", s)
-    # Absolute paths -> basename
     s = re.sub(r"(?:/[A-Za-z0-9._-]+)+/([A-Za-z0-9._-]+)", r"\1", s)
-    # :line:col or :line
     s = re.sub(r":\d+(?::\d+)?", "", s)
-    # Remaining numbers
     s = re.sub(r"\d+", "#", s)
-    # Collapse whitespace
     s = re.sub(r"\s+", " ", s).strip().lower()
     return s
 
@@ -62,7 +56,13 @@ def trigram_jaccard(a: str, b: str) -> float:
 
 
 class CircuitBreaker:
-    """Pure deterministic stopper preventing infinite agent loops and runaway token burn."""
+    """Pure deterministic stopper preventing infinite loops and runaway token burn.
+
+    Crucially separates:
+      - outcome="error": operational/syntax/AST/API failures that SHOULD trip stagnation / no_progress
+      - outcome="refuted": valid scientific trials honestly rejected by statistical gates (normal in finance!)
+        Refuted trials do NOT trip stagnation/no_progress, but repeated near-identical actions STILL trip frustration.
+    """
 
     def __init__(
         self,
@@ -90,18 +90,27 @@ class CircuitBreaker:
             else sum(a.tokens_used for a in attempts)
         )
 
-        # Trailing run of consecutive failures since last success
-        trailing_failures: list[AttemptRecord] = []
+        # Trailing consecutive operational errors (resets on valid scientific progress: success or refuted)
+        trailing_errors: list[AttemptRecord] = []
         for rec in reversed(attempts):
-            if rec.outcome == "failure":
-                trailing_failures.append(rec)
+            if rec.outcome == "error":
+                trailing_errors.append(rec)
+            elif rec.outcome in ("success", "refuted"):
+                break
+        trailing_errors.reverse()
+
+        # Trailing non-success attempts for semantic frustration detection (catches stuck loops repeating tweaks)
+        trailing_non_success: list[AttemptRecord] = []
+        for rec in reversed(attempts):
+            if rec.outcome in ("error", "refuted"):
+                trailing_non_success.append(rec)
             elif rec.outcome == "success":
                 break
-        trailing_failures.reverse()
+        trailing_non_success.reverse()
 
-        # 1. Stagnation: same normalized error signature repeated >= max_stagnation in a row
-        if len(trailing_failures) >= self.max_stagnation:
-            sigs = [normalize_error_signature(r.error) for r in trailing_failures[-self.max_stagnation :]]
+        # 1. Stagnation: same normalized operational error signature repeated >= max_stagnation in a row
+        if len(trailing_errors) >= self.max_stagnation:
+            sigs = [normalize_error_signature(r.error) for r in trailing_errors[-self.max_stagnation :]]
             if sigs[0] and all(s == sigs[0] for s in sigs):
                 return BreakerDecision(
                     tripped=True,
@@ -109,9 +118,9 @@ class CircuitBreaker:
                     reason=f"Same error signature repeated {self.max_stagnation}x: '{sigs[0][:120]}'",
                 )
 
-        # 2. Frustration: near-identical action repeated >= max_frustration in a row
-        if len(trailing_failures) >= self.max_frustration:
-            window = trailing_failures[-self.max_frustration :]
+        # 2. Frustration: near-identical action repeated >= max_frustration in a row (errors OR refuted tweaks)
+        if len(trailing_non_success) >= self.max_frustration:
+            window = trailing_non_success[-self.max_frustration :]
             ref = window[0].action
             if all(trigram_jaccard(ref, r.action) >= self.similarity_threshold for r in window[1:]):
                 return BreakerDecision(
@@ -120,12 +129,12 @@ class CircuitBreaker:
                     reason=f"Near-identical failed action repeated {self.max_frustration}x: '{ref[:120]}'",
                 )
 
-        # 3. No progress: >= max_no_progress consecutive failures
-        if len(trailing_failures) >= self.max_no_progress:
+        # 3. No progress: >= max_no_progress consecutive operational errors
+        if len(trailing_errors) >= self.max_no_progress:
             return BreakerDecision(
                 tripped=True,
                 trigger="no_progress",
-                reason=f"{len(trailing_failures)} consecutive failures without success",
+                reason=f"{len(trailing_errors)} consecutive operational errors without a valid trial",
             )
 
         # 4. Token budget

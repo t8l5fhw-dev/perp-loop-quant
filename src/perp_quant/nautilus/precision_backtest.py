@@ -1,17 +1,16 @@
-"""NautilusTrader BacktestEngine precision verification runner & parity report."""
+"""NautilusTrader BacktestEngine precision verification runner & parity report for Binance USD-M Futures."""
 
 from __future__ import annotations
 
 from decimal import Decimal
-from math import floor, log10
 
 import numpy as np
 from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
 from nautilus_trader.config import LoggingConfig
 from nautilus_trader.model.currencies import USDT
-from nautilus_trader.model.data import Bar, BarSpecification, BarType, FundingRateUpdate
-from nautilus_trader.model.enums import AccountType, AggregationSource, BarAggregation, OmsType, PriceType
-from nautilus_trader.model.identifiers import InstrumentId, Symbol, Venue
+from nautilus_trader.model.data import Bar, BarType, FundingRateUpdate
+from nautilus_trader.model.enums import AccountType, AggregationSource, OmsType
+from nautilus_trader.model.identifiers import Symbol, Venue
 from nautilus_trader.model.instruments import CryptoPerpetual
 from nautilus_trader.model.objects import Currency, Money, Price, Quantity
 from pydantic import BaseModel
@@ -25,13 +24,13 @@ from perp_quant.nautilus.strategy import (
     CrossSectionalPerpStrategy,
     make_bar_spec,
     make_instrument_id,
-    round_sig_figs,
 )
 
 
 class ParityReport(BaseModel):
     venue: str
     factor_expression: str
+    execution_mode: str
     n_symbols: int
     n_bars: int
     initial_capital: float
@@ -42,6 +41,8 @@ class ParityReport(BaseModel):
     nautilus_fill_count: int
     funding_updates_received: int
     rebalance_count: int
+    fallback_used_count: int
+    final_leverage: float
     vectorized_total_return: float
     direction_agreement: bool
     status: str  # "ok" | "warning"
@@ -98,10 +99,8 @@ def _build_perp_instrument(
     )
 
 
-def _format_price(val: float, prec: int, sig_figs: int | None) -> str:
+def _format_price(val: float, prec: int) -> str:
     p = max(10.0 ** (-prec), val)
-    if sig_figs is not None:
-        p = max(10.0 ** (-prec), round_sig_figs(p, sig_figs))
     return f"{p:.{prec}f}"
 
 
@@ -113,9 +112,10 @@ def run_nautilus_precision_backtest(
     initial_capital: float = 100_000.0,
     max_symbols: int = 8,
     max_bars: int | None = None,
+    execution_mode: str = "market",
+    expected_positions_path: str | None = None,
 ) -> ParityReport:
     """Run real NautilusTrader BacktestEngine event-driven verification on a PerpPanel slice."""
-    # Exclude clearly delisted/unlisted symbols to mirror live universe snapshot
     active_syms = [
         sym for j, sym in enumerate(panel.symbols) if sym != "DEADUSDT" and np.all(panel.is_listed[:, j])
     ][:max_symbols]
@@ -126,7 +126,6 @@ def run_nautilus_precision_backtest(
     if max_bars is not None and sub.n_bars > max_bars:
         sub = sub.slice_bars(0, max_bars)
 
-    # Vectorized reference on exact same slice
     pit_mask = build_pit_tradable_mask(sub, constitution)
     scores = compile_and_eval(
         factor_expression,
@@ -169,7 +168,6 @@ def run_nautilus_precision_backtest(
         instruments.append(inst)
         bar_types.append(BarType(inst.id, bar_spec, AggregationSource.EXTERNAL))
 
-    # Build chronological event stream (FundingRateUpdate slightly before Bar at same timestamp)
     events = []
     for t in range(sub.n_bars):
         ts_ns = int(sub.timestamps[t]) * 1_000_000
@@ -200,13 +198,13 @@ def run_nautilus_precision_backtest(
             events.append(
                 Bar(
                     bar_type=bar_types[j],
-                    open=Price.from_str(_format_price(o_v, pp, venue_cfg.price_sig_figs)),
-                    high=Price.from_str(_format_price(h_v, pp, venue_cfg.price_sig_figs)),
-                    low=Price.from_str(_format_price(l_v, pp, venue_cfg.price_sig_figs)),
-                    close=Price.from_str(_format_price(c_v, pp, venue_cfg.price_sig_figs)),
+                    open=Price.from_str(_format_price(o_v, pp)),
+                    high=Price.from_str(_format_price(h_v, pp)),
+                    low=Price.from_str(_format_price(l_v, pp)),
+                    close=Price.from_str(_format_price(c_v, pp)),
                     volume=Quantity.from_str(f"{max(10.0 ** (-sp), v_v):.{sp}f}"),
                     ts_event=ts_ns,
-                    ts_init=ts_ns + 1,  # Ensure FundingRateUpdate arrives just ahead of bar close
+                    ts_init=ts_ns + 1,
                 )
             )
 
@@ -222,11 +220,13 @@ def run_nautilus_precision_backtest(
         max_gross_leverage=constitution.portfolio.max_gross_leverage,
         max_single_weight=constitution.portfolio.max_single_weight,
         long_short_quantile=constitution.portfolio.long_short_quantile,
+        vol_lookback_bars=constitution.portfolio.vol_lookback_bars,
         lookback_bars=48,
         max_ast_depth=constitution.dsl.max_ast_depth,
         max_ast_nodes=constitution.dsl.max_ast_nodes,
-        price_sig_figs=venue_cfg.price_sig_figs,
         initial_capital=initial_capital,
+        execution_mode=execution_mode,
+        expected_positions_path=expected_positions_path,
     )
     strategy = CrossSectionalPerpStrategy(strat_cfg)
     engine.add_strategy(strategy)
@@ -251,6 +251,7 @@ def run_nautilus_precision_backtest(
     return ParityReport(
         venue=venue_cfg.name,
         factor_expression=factor_expression,
+        execution_mode=execution_mode,
         n_symbols=len(sub.symbols),
         n_bars=sub.n_bars,
         initial_capital=initial_capital,
@@ -261,6 +262,8 @@ def run_nautilus_precision_backtest(
         nautilus_fill_count=n_fills,
         funding_updates_received=strategy.funding_updates_received,
         rebalance_count=strategy.rebalance_count,
+        fallback_used_count=strategy._fallback_used_count,
+        final_leverage=strategy._last_leverage,
         vectorized_total_return=vec_total_return,
         direction_agreement=dir_agree,
         status="ok" if n_fills > 0 else "warning",

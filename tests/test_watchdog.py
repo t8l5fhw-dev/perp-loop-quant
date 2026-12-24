@@ -101,3 +101,21 @@ def test_drift_monitor_retires_and_emits_ticket(tmp_path) -> None:
     assert report.action == "RETIRE"
     assert report.ticket is not None
     assert (tickets_dir / f"{report.ticket.ticket_id}.json").exists()
+
+
+def test_kill_switch_reads_expected_positions_file(tmp_path) -> None:
+    import json
+
+    exp_file = tmp_path / "expected_positions.json"
+    exp_file.write_text(
+        json.dumps({"venue": "BINANCE", "positions": {"BTCUSDT": 0.1, "ETHUSDT": -10.0}}),
+        encoding="utf-8",
+    )
+    cfg = load_constitution().watchdog
+    client = MockWatchdogVenueClient(positions=_open_positions())
+    daemon = KillSwitchDaemon(client, cfg, expected_positions_path=exp_file)
+    actions = daemon.evaluate_once()
+    assert actions[0].severity == "critical"
+    assert "position_drift" in actions[0].detail
+    assert client.canceled_all is True
+    assert len(client.closed_positions) == 2

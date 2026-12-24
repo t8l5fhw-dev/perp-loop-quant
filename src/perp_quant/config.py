@@ -100,7 +100,7 @@ class ConstitutionConfig(BaseModel):
 
 
 class VenueConfig(BaseModel):
-    name: Literal["BINANCE", "HYPERLIQUID"]
+    name: Literal["BINANCE"] = "BINANCE"
     funding_interval_hours: int = Field(ge=1, le=24)
     maker_fee_bps: float = Field(ge=0)
     taker_fee_bps: float = Field(ge=0)
@@ -218,17 +218,17 @@ def load_constitution(path: Path | str | None = None) -> ConstitutionConfig:
     return ConstitutionConfig.model_validate(data)
 
 
-def load_venue(venue: str, path: Path | str | None = None) -> VenueConfig:
+def load_venue(venue: str = "BINANCE", path: Path | str | None = None) -> VenueConfig:
     if path:
         target = Path(path)
     else:
         name = venue.upper()
-        if name in {"BINANCE", "BINANCE_FUTURES"}:
+        if name in {"BINANCE", "BINANCE_FUTURES", "BINANCE_UM"}:
             target = PROJECT_ROOT / "config" / "venues" / "binance_futures.yaml"
         elif name in {"HYPERLIQUID", "HL"}:
-            target = PROJECT_ROOT / "config" / "venues" / "hyperliquid.yaml"
+            raise ValueError("Hyperliquid support is deferred; only BINANCE USD-M Futures is enabled.")
         else:
-            raise ValueError(f"Unsupported venue: {venue}")
+            raise ValueError(f"Unsupported venue: {venue}. Currently supported: BINANCE.")
     data = yaml.safe_load(target.read_text(encoding="utf-8"))
     return VenueConfig.model_validate(data)
 

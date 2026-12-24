@@ -37,11 +37,11 @@ gates:
   min_bars_holdout: 120
 
 loop:
-  trial_budget: 20
+  trial_budget: 24
   shortlist_size: 3
   max_stagnation: 3
   max_frustration: 3
-  max_no_progress: 5
+  max_no_progress: 5  # Consecutive operational errors (refuted scientific trials do not trip this)
   max_tokens: 500000
   trigram_similarity_threshold: 0.85
 

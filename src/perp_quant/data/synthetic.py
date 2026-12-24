@@ -58,7 +58,7 @@ def generate_synthetic_perp_dataset(
     T = n_bars
 
     venue_upper = venue.upper()
-    funding_interval_hours = 1 if "HYPERLIQUID" in venue_upper else 8
+    funding_interval_hours = 8
     funding_period_bars = max(1, funding_interval_hours // bar_hours)
 
     # Start timestamp: 2024-01-01T00:00:00Z in epoch ms

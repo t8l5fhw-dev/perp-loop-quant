@@ -65,12 +65,13 @@ def test_exact_funding_settlement_binance_vs_hyperliquid() -> None:
     for t in unsettled_bars:
         assert res_bn.funding_pnl[t] == 0.0
 
-    # Hyperliquid 1h funding (every bar in this fixture)
-    panel_hl = _make_flat_panel(T=T, N=N, funding_val=0.001, funding_every=1)
-    res_hl = run_cross_sectional_backtest(
-        scores, panel_hl, load_venue("HYPERLIQUID"), const, cost_multiplier=0.0, min_active_symbols=2
+    # Hourly funding settlement verification using a custom Binance VenueConfig
+    venue_1h = load_venue("BINANCE").model_copy(update={"funding_interval_hours": 1})
+    panel_1h = _make_flat_panel(T=T, N=N, funding_val=0.001, funding_every=1)
+    res_1h = run_cross_sectional_backtest(
+        scores, panel_1h, venue_1h, const, cost_multiplier=0.0, min_active_symbols=2
     )
-    assert np.all(res_hl.funding_pnl[1:] > 0.0)
+    assert np.all(res_1h.funding_pnl[1:] > 0.0)
 
 
 def test_elevated_2x_cost_strictly_reduces_pnl() -> None:

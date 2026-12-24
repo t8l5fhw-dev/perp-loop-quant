@@ -1,7 +1,8 @@
-"""Unified Typer CLI for perp-loop-quant."""
+"""Unified Typer CLI for perp-loop-quant (Binance USD-M Perpetual Futures)."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import typer
@@ -9,23 +10,28 @@ from rich.console import Console
 from rich.table import Table
 
 from perp_quant.config import load_constitution, load_venue
-from perp_quant.data.ingestors.binance import BinanceFuturesIngestor
-from perp_quant.data.ingestors.hyperliquid import HyperliquidIngestor
+from perp_quant.data.ingestors.binance import DEFAULT_BINANCE_UNIVERSE, BinanceFuturesIngestor
 from perp_quant.data.splits import HoldoutAlreadySpentError, StageStore
 from perp_quant.data.synthetic import generate_synthetic_perp_dataset
-from perp_quant.loop.proposer import HeuristicEvolutionProposer, OpenAICompatibleProposer
+from perp_quant.loop.proposer import (
+    HeuristicEvolutionProposer,
+    LLMSemanticAuditor,
+    MockSemanticAuditor,
+    OpenAICompatibleProposer,
+)
 from perp_quant.loop.runner import BoundedResearchLoop, run_one_use_holdout
+from perp_quant.nautilus.live_node import build_binance_trading_node, validate_live_setup
 from perp_quant.nautilus.precision_backtest import run_nautilus_precision_backtest
+from perp_quant.nautilus.strategy import CrossSectionalPerpConfig
 from perp_quant.watchdog.kill_switch import (
     BinanceFuturesWatchdogClient,
-    HyperliquidWatchdogClient,
     KillSwitchDaemon,
     MockWatchdogVenueClient,
 )
 
 app = typer.Typer(
     name="perp-quant",
-    help="Dual-loop bounded evolutionary framework for crypto perpetual futures (Binance & Hyperliquid).",
+    help="Dual-loop bounded evolutionary quant framework for Binance USD-M Perpetual Futures.",
     no_args_is_help=True,
 )
 console = Console()
@@ -34,16 +40,15 @@ console = Console()
 @app.command("init-synthetic")
 def init_synthetic(
     out: Path = typer.Option(..., "--out", help="Output directory for synthetic staged parquet store"),
-    venue: str = typer.Option("BINANCE", "--venue", help="BINANCE or HYPERLIQUID"),
     n_symbols: int = typer.Option(12, "--symbols"),
     n_bars: int = typer.Option(1800, "--bars"),
     seed: int = typer.Option(42, "--seed"),
 ) -> None:
-    """Generate a synthetic multi-regime perpetual futures dataset with planted alpha."""
+    """Generate a synthetic multi-regime Binance perpetual futures dataset with planted alpha."""
     const = load_constitution()
     store = generate_synthetic_perp_dataset(
         output_dir=out,
-        venue=venue,
+        venue="BINANCE",
         n_symbols=n_symbols,
         n_bars=n_bars,
         bar_hours=int(const.bar_hours),
@@ -61,41 +66,60 @@ def init_synthetic(
     console.print(f"[green]Manifest hash:[/green] {manifest.manifest_hash}")
 
 
-@app.command("ingest")
-def ingest(
-    venue: str = typer.Option("BINANCE", "--venue", help="BINANCE or HYPERLIQUID"),
-    symbols: str = typer.Option("BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT", "--symbols", help="Comma-separated symbols"),
-    interval: str = typer.Option("4h", "--interval"),
-    limit: int = typer.Option(500, "--limit"),
+@app.command("ingest-binance")
+def ingest_binance(
+    symbols: str = typer.Option(
+        ",".join(DEFAULT_BINANCE_UNIVERSE),
+        "--symbols",
+        help="Comma-separated Binance USD-M perpetual symbols",
+    ),
+    start: str = typer.Option("2024-06", "--start", help="Start month (YYYY-MM)"),
+    end: str = typer.Option("2025-11", "--end", help="End month (YYYY-MM)"),
+    interval: str = typer.Option("4h", "--interval", help="Bar interval (15m, 1h, 4h, 1d)"),
     out: Path = typer.Option(..., "--out", help="Output directory for staged parquet store"),
+    cache_dir: Path | None = typer.Option(None, "--cache-dir", help="Optional ZIP archive cache directory"),
+    rest_tail: bool = typer.Option(True, "--rest-tail/--no-rest-tail", help="Fetch tail via REST if needed"),
+    max_workers: int = typer.Option(6, "--workers", help="Concurrent download threads"),
 ) -> None:
-    """Fetch public historical perpetual futures data (no API key required)."""
+    """Fetch multi-month Binance USD-M Futures history via Vision archives + paginated REST (no API key)."""
     sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
-    v = venue.upper()
-    if v in {"BINANCE", "BINANCE_FUTURES"}:
-        df = BinanceFuturesIngestor().fetch_universe(sym_list, interval=interval, limit=limit)
-        venue_name = "BINANCE"
-    elif v in {"HYPERLIQUID", "HL"}:
-        df = HyperliquidIngestor().fetch_universe(sym_list, interval=interval, lookback_bars=limit)
-        venue_name = "HYPERLIQUID"
-    else:
-        raise typer.BadParameter(f"Unsupported venue: {venue}")
-    store = StageStore.materialize(df, output_dir=out, venue=venue_name, bar_interval=interval)
-    console.print(f"[green]Ingested {df.height} rows into {store.root_dir}[/green]")
+    ingestor = BinanceFuturesIngestor()
+    console.print(f"Fetching {len(sym_list)} Binance symbols ({start} .. {end}, {interval})...")
+    df = ingestor.fetch_history_range(
+        symbols=sym_list,
+        interval=interval,
+        start_month=start,
+        end_month=end,
+        include_rest_tail=rest_tail,
+        cache_dir=cache_dir,
+        max_workers=max_workers,
+    )
+    store = StageStore.materialize(df, output_dir=out, venue="BINANCE", bar_interval=interval)
+    manifest = store.load_manifest()
+    table = Table(title="Binance Historical Dataset Materialized")
+    table.add_column("Split")
+    table.add_column("Rows", justify="right")
+    table.add_column("Bars", justify="right")
+    table.add_column("SHA-256 (prefix)")
+    for name, meta in manifest.splits.items():
+        table.add_row(name, str(meta.row_count), str(meta.n_bars), meta.sha256[:16])
+    console.print(table)
+    console.print(f"[green]Total rows:[/green] {df.height} -> {store.root_dir}")
 
 
 @app.command("run-loop")
 def run_loop(
     data_dir: Path = typer.Option(..., "--data-dir"),
     campaign_dir: Path = typer.Option(..., "--campaign-dir"),
-    venue: str = typer.Option("BINANCE", "--venue"),
     proposer: str = typer.Option("heuristic", "--proposer", help="heuristic or llm"),
+    auditor: str = typer.Option("mock", "--auditor", help="mock or llm"),
     campaign_id: str | None = typer.Option(None, "--campaign-id"),
 ) -> None:
     """Run bounded Discovery -> Shortlist -> Validation R&D loop (stops at holdout_ready)."""
     const = load_constitution()
-    venue_cfg = load_venue(venue)
+    venue_cfg = load_venue("BINANCE")
     store = StageStore(data_dir)
+
     if proposer.lower() == "heuristic":
         prop = HeuristicEvolutionProposer()
     elif proposer.lower() == "llm":
@@ -103,12 +127,20 @@ def run_loop(
     else:
         raise typer.BadParameter("proposer must be 'heuristic' or 'llm'")
 
+    if auditor.lower() == "mock":
+        aud = MockSemanticAuditor()
+    elif auditor.lower() == "llm":
+        aud = LLMSemanticAuditor()
+    else:
+        raise typer.BadParameter("auditor must be 'mock' or 'llm'")
+
     loop = BoundedResearchLoop(
         stage_store=store,
         campaign_dir=campaign_dir,
         constitution=const,
         venue_cfg=venue_cfg,
         proposer=prop,
+        auditor=aud,
         campaign_id=campaign_id,
     )
     summary = loop.run()
@@ -147,11 +179,10 @@ def run_loop(
 def unlock_holdout(
     data_dir: Path = typer.Option(..., "--data-dir"),
     campaign_dir: Path = typer.Option(..., "--campaign-dir"),
-    venue: str = typer.Option("BINANCE", "--venue"),
 ) -> None:
     """Irreversibly unlock the one-use holdout stage and export research-only finding JSON."""
     const = load_constitution()
-    venue_cfg = load_venue(venue)
+    venue_cfg = load_venue("BINANCE")
     store = StageStore(data_dir)
     try:
         finding = run_one_use_holdout(campaign_dir, store, const, venue_cfg)
@@ -171,13 +202,14 @@ def nautilus_verify(
     data_dir: Path = typer.Option(..., "--data-dir"),
     split: str = typer.Option("validation", "--split"),
     expr: str = typer.Option("-cs_zscore(ts_mean(funding_rate, 6))", "--expr"),
-    venue: str = typer.Option("BINANCE", "--venue"),
+    execution_mode: str = typer.Option("market", "--execution-mode", help="market or post_only_ioc"),
     max_symbols: int = typer.Option(8, "--max-symbols"),
     max_bars: int = typer.Option(120, "--max-bars"),
+    expected_positions: Path | None = typer.Option(None, "--expected-positions"),
 ) -> None:
     """Run event-driven NautilusTrader BacktestEngine precision verification."""
     const = load_constitution()
-    venue_cfg = load_venue(venue)
+    venue_cfg = load_venue("BINANCE")
     store = StageStore(data_dir)
     if split not in ("discovery", "validation"):
         raise typer.BadParameter("Use 'discovery' or 'validation' for parity checks.")
@@ -189,6 +221,8 @@ def nautilus_verify(
         constitution=const,
         max_symbols=max_symbols,
         max_bars=max_bars,
+        execution_mode=execution_mode,
+        expected_positions_path=str(expected_positions) if expected_positions else None,
     )
     table = Table(title=f"NautilusTrader Parity Report ({report.venue})")
     table.add_column("Field")
@@ -198,12 +232,52 @@ def nautilus_verify(
     console.print(table)
 
 
+@app.command("run-live")
+def run_live(
+    expr: str = typer.Option(..., "--expr", help="Certified causal DSL expression"),
+    symbols: str = typer.Option("BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT", "--symbols"),
+    execution_mode: str = typer.Option("post_only_ioc", "--execution-mode", help="market or post_only_ioc"),
+    expected_positions: Path = typer.Option(Path("./runtime_state/expected_positions.json"), "--expected-positions"),
+    testnet: bool = typer.Option(True, "--testnet/--mainnet"),
+    validate_only: bool = typer.Option(False, "--validate-only", help="Validate TradingNodeConfig and exit"),
+) -> None:
+    """Build (and optionally run) a NautilusTrader live TradingNode on Binance USD-M Futures."""
+    const = load_constitution()
+    sym_list = tuple(s.strip().upper() for s in symbols.split(",") if s.strip())
+    strat_cfg = CrossSectionalPerpConfig(
+        venue="BINANCE",
+        symbols=sym_list,
+        bar_step_minutes=const.bar_step_minutes,
+        factor_expression=expr,
+        rebalance_every_bars=const.portfolio.rebalance_every_bars,
+        target_annual_vol=const.portfolio.target_annual_vol,
+        max_gross_leverage=const.portfolio.max_gross_leverage,
+        max_single_weight=const.portfolio.max_single_weight,
+        long_short_quantile=const.portfolio.long_short_quantile,
+        vol_lookback_bars=const.portfolio.vol_lookback_bars,
+        execution_mode=execution_mode,
+        expected_positions_path=str(expected_positions),
+    )
+
+    if validate_only:
+        summary = validate_live_setup(strat_cfg, testnet=testnet)
+        console.print_json(json.dumps(summary, indent=2))
+        return
+
+    node = build_binance_trading_node(strat_cfg, testnet=testnet)
+    try:
+        node.run()
+    finally:
+        node.dispose()
+
+
 @app.command("run-watchdog")
 def run_watchdog(
-    venue: str = typer.Option("MOCK", "--venue", help="MOCK, BINANCE, or HYPERLIQUID"),
+    venue: str = typer.Option("MOCK", "--venue", help="MOCK or BINANCE"),
     dry_run: bool = typer.Option(True, "--dry-run/--live"),
     once: bool = typer.Option(False, "--once"),
-    state_path: Path = typer.Option(Path("./watchdog_state.json"), "--state-path"),
+    state_path: Path = typer.Option(Path("./runtime_state/watchdog_state.json"), "--state-path"),
+    expected_positions: Path | None = typer.Option(None, "--expected-positions"),
     testnet: bool = typer.Option(True, "--testnet/--mainnet"),
 ) -> None:
     """Run the standalone Kill Switch risk watchdog independent of the trading engine."""
@@ -213,15 +287,14 @@ def run_watchdog(
         client = MockWatchdogVenueClient()
     elif v in {"BINANCE", "BINANCE_FUTURES"}:
         client = BinanceFuturesWatchdogClient(testnet=testnet)
-    elif v in {"HYPERLIQUID", "HL"}:
-        client = HyperliquidWatchdogClient(testnet=testnet)
     else:
-        raise typer.BadParameter(f"Unsupported venue: {venue}")
+        raise typer.BadParameter(f"Unsupported venue: {venue}. Use MOCK or BINANCE (Hyperliquid deferred).")
 
     daemon = KillSwitchDaemon(
         venue_client=client,
         config=const.watchdog,
         state_path=state_path,
+        expected_positions_path=expected_positions,
         dry_run=dry_run,
     )
     if once:
