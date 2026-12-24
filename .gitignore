@@ -1,0 +1,28 @@
+# Virtual environments
+.venv/
+venv/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets & credentials
+.env
+.env.*
+.secrets/
+*_key*
+
+# Runtime data & outputs (anchored to repo root so src/perp_quant/data/ is kept)
+/data/
+/campaigns/
+/watchdog_state.json
+*.parquet
+*.log
+
+# OS metadata
+.DS_Store

@@ -1,0 +1,7 @@
+name: "BINANCE"
+funding_interval_hours: 8
+maker_fee_bps: 2.0
+taker_fee_bps: 5.0
+slippage_bps: 3.0
+maintenance_margin_rate: 0.005
+price_sig_figs: null

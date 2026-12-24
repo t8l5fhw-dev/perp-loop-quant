@@ -1,0 +1,149 @@
+"""Tests for perpetual backtest engine: funding settlement, 2x costs, mark-price liquidation, PIT mask."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from perp_quant.backtest.engine import run_cross_sectional_backtest
+from perp_quant.config import load_constitution, load_venue
+from perp_quant.data.schema import PerpPanel
+
+
+def _make_flat_panel(T: int = 30, N: int = 4, funding_val: float = 0.001, funding_every: int = 2) -> PerpPanel:
+    ts = 1_700_000_000_000 + np.arange(T, dtype=np.int64) * 4 * 3600 * 1000
+    base_syms = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "AVAXUSDT", "LINKUSDT", "ARBUSDT", "OPUSDT"]
+    symbols = [base_syms[i] if i < len(base_syms) else f"ALT{i}USDT" for i in range(N)]
+    close = np.full((T, N), 100.0, dtype=np.float64)
+    qv = np.full((T, N), 20_000_000.0, dtype=np.float64)
+    fr = np.zeros((T, N), dtype=np.float64)
+    for t in range(T):
+        if t % funding_every == 0:
+            # Make first half positive funding, second half negative funding
+            fr[t, : N // 2] = funding_val
+            fr[t, N // 2 :] = -funding_val
+    return PerpPanel(
+        timestamps=ts,
+        symbols=symbols,
+        open=close.copy(),
+        high=close.copy(),
+        low=close.copy(),
+        close=close.copy(),
+        mark_price=close.copy(),
+        mark_low=close.copy(),
+        mark_high=close.copy(),
+        volume=qv / close,
+        quote_volume=qv,
+        funding_rate=fr,
+        open_interest=qv * 2.0,
+        basis=np.zeros((T, N)),
+        is_listed=np.ones((T, N), dtype=bool),
+    )
+
+
+def test_exact_funding_settlement_binance_vs_hyperliquid() -> None:
+    const = load_constitution()
+    # Constant factor: long coins with negative funding (second half), short positive funding (first half)
+    # => receives funding EVERY settlement bar!
+    T, N = 20, 4
+    scores = np.tile(np.array([-1.0, -1.0, 1.0, 1.0]), (T, 1))
+
+    # Binance 8h funding (every 2nd 4h bar)
+    panel_bn = _make_flat_panel(T=T, N=N, funding_val=0.002, funding_every=2)
+    res_bn = run_cross_sectional_backtest(
+        scores, panel_bn, load_venue("BINANCE"), const, cost_multiplier=0.0, min_active_symbols=2
+    )
+    # Verify dollar-neutral weights sum to 0 and gross <= max_gross_leverage
+    np.testing.assert_allclose(np.sum(res_bn.weights, axis=1), 0.0, atol=1e-9)
+    assert np.all(np.sum(np.abs(res_bn.weights), axis=1) <= const.portfolio.max_gross_leverage + 1e-9)
+    # Exact check on settled bars: f_pnl = -dot(w, funding_rate) = +gross_lev * 0.002
+    settled_bars = [t for t in range(1, T) if t % 2 == 0]
+    for t in settled_bars:
+        gross = float(np.sum(np.abs(res_bn.weights[t])))
+        assert gross > 0
+        np.testing.assert_allclose(res_bn.funding_pnl[t], gross * 0.002, rtol=1e-6)
+    unsettled_bars = [t for t in range(1, T) if t % 2 != 0]
+    for t in unsettled_bars:
+        assert res_bn.funding_pnl[t] == 0.0
+
+    # Hyperliquid 1h funding (every bar in this fixture)
+    panel_hl = _make_flat_panel(T=T, N=N, funding_val=0.001, funding_every=1)
+    res_hl = run_cross_sectional_backtest(
+        scores, panel_hl, load_venue("HYPERLIQUID"), const, cost_multiplier=0.0, min_active_symbols=2
+    )
+    assert np.all(res_hl.funding_pnl[1:] > 0.0)
+
+
+def test_elevated_2x_cost_strictly_reduces_pnl() -> None:
+    const = load_constitution()
+    venue = load_venue("BINANCE")
+    T, N = 40, 6
+    panel = _make_flat_panel(T=T, N=N, funding_val=0.0)
+    rng = np.random.default_rng(1)
+    scores = rng.standard_normal((T, N))
+
+    r1 = run_cross_sectional_backtest(scores, panel, venue, const, cost_multiplier=1.0, min_active_symbols=2)
+    r2 = run_cross_sectional_backtest(scores, panel, venue, const, cost_multiplier=2.0, min_active_symbols=2)
+
+    assert np.sum(r1.fee_slippage_cost) > 0
+    np.testing.assert_allclose(np.sum(r2.fee_slippage_cost), 2.0 * np.sum(r1.fee_slippage_cost), rtol=1e-9)
+    assert np.sum(r2.net_returns) < np.sum(r1.net_returns)
+
+
+def test_mark_price_liquidation_triggers_even_if_close_recovers() -> None:
+    const = load_constitution().model_copy(deep=True)
+    const.portfolio.max_gross_leverage = 10.0
+    const.portfolio.max_single_weight = 1.0
+    const.portfolio.target_annual_vol = 4.0
+    venue = load_venue("BINANCE")
+
+    T, N = 20, 4
+    panel = _make_flat_panel(T=T, N=N, funding_val=0.0)
+    # Tiny price oscillation on bars 0..9 so vol-targeting activates (lev scales up to 10x)
+    for t in range(1, 10):
+        delta = 0.0005 if t % 2 == 0 else -0.0005
+        panel.close[t, 2:] = 100.0 * (1.0 + delta)
+    # Dual-sided mark wick: -90% drop on LONG leg + +25% squeeze on SHORT leg while close stays 100.0
+    panel.mark_low[10, 2:] = 10.0
+    panel.mark_high[10, :2] = 125.0
+    scores = np.tile(np.array([-1.0, -1.0, 1.0, 1.0]), (T, 1))
+
+    res = run_cross_sectional_backtest(scores, panel, venue, const, cost_multiplier=1.0, min_active_symbols=2)
+    assert res.liquidations >= 1
+    assert np.all(res.weights[11:] == 0.0)
+
+
+def test_pit_mask_excludes_illiquid_and_delisted_symbols() -> None:
+    const = load_constitution()
+    venue = load_venue("BINANCE")
+    T, N = 25, 5
+    panel = _make_flat_panel(T=T, N=N, funding_val=0.0)
+    panel.symbols.append("DEADUSDT")
+    # Expand arrays to 6 columns; DEADUSDT is illiquid & gets NaN closes after bar 10
+    dead_close = np.full((T, 1), 1.0)
+    dead_close[10:, 0] = np.nan
+    dead_qv = np.full((T, 1), 50_000.0)  # Below min_24h_quote_volume_usd
+    dead_listed = np.ones((T, 1), dtype=bool)
+    dead_listed[10:, 0] = False
+
+    panel = PerpPanel(
+        timestamps=panel.timestamps,
+        symbols=panel.symbols,
+        open=np.hstack([panel.open, dead_close]),
+        high=np.hstack([panel.high, dead_close]),
+        low=np.hstack([panel.low, dead_close]),
+        close=np.hstack([panel.close, dead_close]),
+        mark_price=np.hstack([panel.mark_price, dead_close]),
+        mark_low=np.hstack([panel.mark_low, dead_close]),
+        mark_high=np.hstack([panel.mark_high, dead_close]),
+        volume=np.hstack([panel.volume, dead_qv]),
+        quote_volume=np.hstack([panel.quote_volume, dead_qv]),
+        funding_rate=np.hstack([panel.funding_rate, np.zeros((T, 1))]),
+        open_interest=np.hstack([panel.open_interest, dead_qv]),
+        basis=np.hstack([panel.basis, np.zeros((T, 1))]),
+        is_listed=np.hstack([panel.is_listed, dead_listed]),
+    )
+    scores = np.tile(np.array([-2.0, -1.0, 0.0, 1.0, 2.0, 999.0]), (T, 1))
+    res = run_cross_sectional_backtest(scores, panel, venue, const, min_active_symbols=2)
+
+    assert np.all(np.isfinite(res.equity_curve))
+    assert np.all(res.weights[:, -1] == 0.0)  # DEADUSDT never traded

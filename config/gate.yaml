@@ -1,0 +1,13 @@
+version: 1
+max_files: 10
+denylist:
+  - "**/secrets/**"
+  - "**/.secrets/**"
+  - "config/constitution.yaml"
+  - "**/.env*"
+  - "**/*_key*"
+  - "src/perp_quant/backtest/gates.py"
+  - "src/perp_quant/watchdog/**"
+auto_allowlist:
+  - "research_artifacts/**"
+  - "strategies/candidates/**"

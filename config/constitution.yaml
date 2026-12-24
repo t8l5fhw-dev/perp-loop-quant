@@ -1,0 +1,54 @@
+# Read-only outer-loop contract for perp-loop-quant.
+# Autonomous agents MUST NOT modify this file.
+
+bar_interval: "4h"
+
+universe:
+  min_24h_quote_volume_usd: 5000000.0
+  min_active_symbols: 8
+  btc_symbol: "BTCUSDT"
+
+portfolio:
+  target_annual_vol: 0.25
+  max_gross_leverage: 2.0
+  max_single_weight: 0.20
+  rebalance_every_bars: 1
+  long_short_quantile: 0.30
+  vol_lookback_bars: 42
+
+dsl:
+  max_ast_depth: 5
+  max_ast_nodes: 25
+  max_factor_corr_with_library: 0.50
+  min_ast_novelty_jaccard_dist: 0.25
+
+gates:
+  min_net_sharpe_discovery: 1.0
+  min_net_sharpe_validation: 0.8
+  elevated_cost_multiplier: 2.0
+  bootstrap_resamples: 1000
+  bootstrap_ci_alpha: 0.05
+  max_abs_btc_beta: 0.25
+  max_single_regime_pnl_share: 0.70
+  max_liquidations: 0
+  min_dsr_prob: 0.65
+  min_bars_discovery: 400
+  min_bars_validation: 180
+  min_bars_holdout: 120
+
+loop:
+  trial_budget: 20
+  shortlist_size: 3
+  max_stagnation: 3
+  max_frustration: 3
+  max_no_progress: 5
+  max_tokens: 500000
+  trigram_similarity_threshold: 0.85
+
+watchdog:
+  poll_interval_sec: 10
+  max_daily_drawdown: 0.03
+  max_total_drawdown: 0.08
+  min_margin_ratio: 0.15
+  max_abs_funding_rate_8h: 0.005
+  max_position_drift_pct: 0.05
