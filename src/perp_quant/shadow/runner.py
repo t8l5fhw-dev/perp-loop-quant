@@ -215,6 +215,26 @@ class MainnetShadowRunner:
 
     def step_once(self, panel_override: PerpPanel | None = None) -> ShadowTickReport:
         state = self._load_or_init_state()
+        if panel_override is None and state.last_bar_ts_ms is not None:
+            step_ms = INTERVAL_MS[self.constitution.bar_interval]
+            now_ms = int(datetime.now(UTC).timestamp() * 1000)
+            if now_ms < state.last_bar_ts_ms + 2 * step_ms + 5_000:
+                return ShadowTickReport(
+                    status="noop_same_bar",
+                    bar_ts_ms=state.last_bar_ts_ms,
+                    bar_iso=datetime.fromtimestamp(state.last_bar_ts_ms / 1000.0, tz=UTC).isoformat(),
+                    equity=state.equity,
+                    bar_return=0.0,
+                    funding_pnl=0.0,
+                    execution_cost_usd=0.0,
+                    avg_spread_bps=0.0,
+                    turnover=0.0,
+                    gross_leverage=state.last_leverage,
+                    n_positions=sum(1 for q in state.positions.values() if abs(q) > 0),
+                    rebalanced=False,
+                    drift_action="KEEP",
+                    drift_reason="Waiting for next closed bar",
+                )
         panel = panel_override if panel_override is not None else self._fetch_closed_panel()
         if panel.n_bars == 0:
             return ShadowTickReport(
@@ -450,7 +470,22 @@ class MainnetShadowRunner:
     def run_forever(self, poll_interval_sec: int = 60, max_ticks: int | None = None) -> None:
         ticks = 0
         while max_ticks is None or ticks < max_ticks:
-            self.step_once()
+            now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+            try:
+                report = self.step_once()
+                if ticks == 0 or report.status != "noop_same_bar":
+                    print(
+                        f"[{now_iso}] status={report.status} bar={report.bar_iso} "
+                        f"equity={report.equity:.2f} pos={report.n_positions} "
+                        f"rebalanced={report.rebalanced} spread_bps={report.avg_spread_bps:.2f} "
+                        f"drift={report.drift_action}",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(
+                    f"[{now_iso}] [ERROR] {type(exc).__name__}: {exc}",
+                    flush=True,
+                )
             ticks += 1
-            if max_ticks is None or ticks < max_ticks:
+            if poll_interval_sec > 0 and (max_ticks is None or ticks < max_ticks):
                 time.sleep(poll_interval_sec)

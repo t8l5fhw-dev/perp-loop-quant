@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -13,7 +14,12 @@ from perp_quant.data.schema import PerpPanel
 from perp_quant.data.synthetic import generate_synthetic_perp_dataset
 from perp_quant.dsl.validator import required_warmup_bars
 from perp_quant.nautilus.strategy import CrossSectionalPerpConfig, CrossSectionalPerpStrategy
-from perp_quant.shadow.runner import BinancePublicBookClient, MainnetShadowRunner
+from perp_quant.shadow.runner import (
+    BinancePublicBookClient,
+    MainnetShadowRunner,
+    ShadowState,
+    ShadowTickReport,
+)
 
 
 def test_required_warmup_bars() -> None:
@@ -161,3 +167,90 @@ def test_mainnet_shadow_runner_lifecycle_and_idempotency(tmp_path: Path) -> None
     assert r_short.n_positions == 0
 
     book_client._client.close()  # type: ignore[union-attr]
+
+
+def test_shadow_runner_skips_rest_before_next_bar_close(tmp_path: Path) -> None:
+    const = load_constitution(Path("config/prereg_daily_rebal.yaml"))
+    venue = load_venue("BINANCE")
+    shadow_dir = tmp_path / "shadow_gated"
+    shadow_dir.mkdir(parents=True, exist_ok=True)
+
+    step_ms = 4 * 3600 * 1000
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    last_closed_open_ms = ((now_ms // step_ms) - 1) * step_ms
+    seeded = ShadowState(
+        strategy_name="funding_carry_slow_72",
+        factor_expression="neg(cs_rank(ts_mean(funding_rate, 72)))",
+        symbols=["BTCUSDT", "ETHUSDT"],
+        initial_capital=100_000.0,
+        equity=100_000.0,
+        high_water_mark=100_000.0,
+        last_bar_ts_ms=last_closed_open_ms,
+        positions={"BTCUSDT": 0.5, "ETHUSDT": -10.0},
+        last_leverage=1.0,
+    )
+    (shadow_dir / "shadow_state.json").write_text(seeded.model_dump_json(indent=2), encoding="utf-8")
+
+    class FailingIngestor:
+        def fetch_universe(self, *args, **kwargs):
+            raise AssertionError("should not fetch klines before next bar close")
+
+    class FailingBookClient:
+        def fetch_book_tickers(self, *args, **kwargs):
+            raise AssertionError("should not fetch book tickers before next bar close")
+
+    runner = MainnetShadowRunner(
+        strategy_name="funding_carry_slow_72",
+        factor_expression="neg(cs_rank(ts_mean(funding_rate, 72)))",
+        symbols=["BTCUSDT", "ETHUSDT"],
+        constitution=const,
+        venue_cfg=venue,
+        shadow_dir=shadow_dir,
+        ingestor=FailingIngestor(),  # type: ignore[arg-type]
+        book_client=FailingBookClient(),  # type: ignore[arg-type]
+    )
+    report = runner.step_once()
+    assert report.status == "noop_same_bar"
+    assert report.bar_ts_ms == last_closed_open_ms
+    assert report.n_positions == 2
+    assert report.rebalanced is False
+
+
+def test_shadow_runner_run_forever_survives_transient_error(tmp_path: Path, monkeypatch) -> None:
+    const = load_constitution(Path("config/prereg_daily_rebal.yaml"))
+    venue = load_venue("BINANCE")
+    runner = MainnetShadowRunner(
+        strategy_name="funding_carry_slow_72",
+        factor_expression="neg(cs_rank(ts_mean(funding_rate, 72)))",
+        symbols=["BTCUSDT", "ETHUSDT"],
+        constitution=const,
+        venue_cfg=venue,
+        shadow_dir=tmp_path / "shadow_recover",
+    )
+    calls = {"count": 0}
+
+    def fake_step_once() -> ShadowTickReport:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise httpx.ConnectError("transient")
+        return ShadowTickReport(
+            status="stepped",
+            bar_ts_ms=1700000000000,
+            bar_iso="2023-11-14T22:13:20+00:00",
+            equity=100_000.0,
+            bar_return=0.0,
+            funding_pnl=0.0,
+            execution_cost_usd=0.0,
+            avg_spread_bps=1.5,
+            turnover=0.0,
+            gross_leverage=1.0,
+            n_positions=2,
+            rebalanced=False,
+            drift_action="KEEP",
+            drift_reason="ok",
+        )
+
+    monkeypatch.setattr(runner, "step_once", fake_step_once)
+    runner.run_forever(poll_interval_sec=0, max_ticks=2)
+    assert calls["count"] == 2
+
