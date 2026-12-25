@@ -56,5 +56,30 @@ services:
       - /app/runtime_state/expected_positions.json
       - --dry-run
 
+  shadow-runner:
+    build: .
+    profiles: ["shadow"]
+    restart: unless-stopped
+    volumes:
+      - shadow_runs:/app/shadow_runs
+      - runtime_state:/app/runtime_state
+    command:
+      - run-shadow
+      - --name
+      - funding_carry_slow_72
+      - --expr
+      - "neg(cs_rank(ts_mean(funding_rate, 72)))"
+      - --preset
+      - extended
+      - --constitution
+      - config/prereg_daily_rebal.yaml
+      - --shadow-dir
+      - /app/shadow_runs/funding_carry_slow_72
+      - --expected-positions
+      - /app/runtime_state/expected_positions.json
+      - --poll-sec
+      - "60"
+
 volumes:
   runtime_state:
+  shadow_runs:

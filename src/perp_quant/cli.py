@@ -28,6 +28,7 @@ from perp_quant.loop.session import AgentCampaignSession
 from perp_quant.nautilus.live_node import build_binance_trading_node, validate_live_setup
 from perp_quant.nautilus.precision_backtest import run_nautilus_precision_backtest
 from perp_quant.nautilus.strategy import CrossSectionalPerpConfig
+from perp_quant.shadow.runner import MainnetShadowRunner
 from perp_quant.watchdog.kill_switch import (
     BinanceFuturesWatchdogClient,
     KillSwitchDaemon,
@@ -437,6 +438,51 @@ def campaign_status(
         venue_cfg=venue_cfg,
     )
     console.print_json(json.dumps(session.get_status(), indent=2))
+
+
+@app.command("run-shadow")
+def run_shadow(
+    expr: str = typer.Option("neg(cs_rank(ts_mean(funding_rate, 72)))", "--expr"),
+    name: str = typer.Option("funding_carry_slow_72", "--name"),
+    symbols: str | None = typer.Option(None, "--symbols", help="Comma-separated Binance symbols"),
+    preset: str = typer.Option("extended", "--preset", help="default (16) or extended (30)"),
+    shadow_dir: Path = typer.Option(Path("./shadow_runs/default"), "--shadow-dir"),
+    constitution: Path | None = typer.Option(None, "--constitution", help="Path to constitution YAML"),
+    certified_sharpe: float = typer.Option(1.38, "--certified-sharpe"),
+    initial_capital: float = typer.Option(100_000.0, "--initial-capital"),
+    expected_positions: Path | None = typer.Option(None, "--expected-positions"),
+    once: bool = typer.Option(False, "--once"),
+    poll_sec: int = typer.Option(60, "--poll-sec"),
+) -> None:
+    """Run keyless Binance Mainnet shadow/paper mode on real public data & bookTicker spreads."""
+    const = load_constitution(constitution)
+    venue_cfg = load_venue("BINANCE")
+    if symbols:
+        sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    elif preset.lower() == "extended":
+        sym_list = list(EXTENDED_BINANCE_UNIVERSE)
+    elif preset.lower() == "default":
+        sym_list = list(DEFAULT_BINANCE_UNIVERSE)
+    else:
+        raise typer.BadParameter("preset must be 'default' or 'extended'")
+
+    runner = MainnetShadowRunner(
+        strategy_name=name,
+        factor_expression=expr,
+        symbols=sym_list,
+        constitution=const,
+        venue_cfg=venue_cfg,
+        shadow_dir=shadow_dir,
+        certified_sharpe=certified_sharpe,
+        initial_capital=initial_capital,
+        expected_positions_path=expected_positions,
+    )
+    if once:
+        report = runner.step_once()
+        console.print_json(report.model_dump_json(indent=2))
+    else:
+        console.print(f"Starting Mainnet shadow runner '{name}' for {len(sym_list)} symbols (poll={poll_sec}s)")
+        runner.run_forever(poll_interval_sec=poll_sec)
 
 
 if __name__ == "__main__":

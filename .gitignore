@@ -22,6 +22,7 @@ build/
 /data/
 /campaigns/
 /runtime_state/
+/shadow_runs/
 /watchdog_state.json
 *.parquet
 *.log

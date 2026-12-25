@@ -32,7 +32,7 @@ from nautilus_trader.trading.strategy import Strategy
 
 from perp_quant.backtest.engine import _normalize_dollar_neutral_weights
 from perp_quant.data.schema import PerpPanel
-from perp_quant.dsl.validator import compile_and_eval
+from perp_quant.dsl.validator import compile_and_eval, required_warmup_bars
 
 
 def make_instrument_id(symbol: str, venue: str = "BINANCE") -> InstrumentId:
@@ -76,7 +76,7 @@ class CrossSectionalPerpConfig(StrategyConfig, frozen=True):
     max_single_weight: float = 0.20
     long_short_quantile: float = 0.30
     vol_lookback_bars: int = 42
-    lookback_bars: int = 48
+    lookback_bars: int = 192
     max_ast_depth: int = 5
     max_ast_nodes: int = 25
     initial_capital: float = 100_000.0
@@ -122,10 +122,53 @@ class CrossSectionalPerpStrategy(Strategy):
         self._post_only_pending: dict[ClientOrderId, tuple[InstrumentId, OrderSide, Quantity]] = {}
         self._fallback_used_count: int = 0
 
+        self._min_warmup_bars: int = required_warmup_bars(config.factor_expression, min_floor=8)
         self._sync_bar_count: int = 0
         self.funding_updates_received: int = 0
         self.rebalance_count: int = 0
         self.bars_per_year: float = (365.0 * 24.0 * 60.0) / max(1.0, float(config.bar_step_minutes))
+
+    def warmup_from_panel(self, panel: PerpPanel) -> int:
+        """Pre-populate rolling causal buffers from historical closed bars before live streaming."""
+        sub = panel.subset_symbols(list(self.cfg.symbols))
+        sym_to_col = {s: idx for idx, s in enumerate(sub.symbols)}
+        n_cfg = len(self.cfg.symbols)
+        start = max(0, sub.n_bars - self.cfg.lookback_bars)
+
+        self._history_ts.clear()
+        self._history_open.clear()
+        self._history_high.clear()
+        self._history_low.clear()
+        self._history_close.clear()
+        self._history_vol.clear()
+        self._history_funding.clear()
+
+        def align_row(mat: np.ndarray, t: int, default: float = np.nan) -> np.ndarray:
+            row = np.full(n_cfg, default, dtype=np.float64)
+            for i, sym in enumerate(self.cfg.symbols):
+                col = sym_to_col.get(sym)
+                if col is not None:
+                    row[i] = float(mat[t, col])
+            return row
+
+        warmed = 0
+        for t in range(start, sub.n_bars):
+            self._history_ts.append(int(sub.timestamps[t]))
+            self._history_open.append(align_row(sub.open, t))
+            self._history_high.append(align_row(sub.high, t))
+            self._history_low.append(align_row(sub.low, t))
+            c_row = align_row(sub.close, t)
+            self._history_close.append(c_row)
+            self._history_vol.append(align_row(sub.volume, t, default=0.0))
+            f_row = align_row(sub.funding_rate, t, default=0.0)
+            f_row = np.where(np.isfinite(f_row), f_row, 0.0)
+            self._history_funding.append(f_row)
+            self._latest_funding = f_row.copy()
+            self._last_close_row = c_row.copy()
+            warmed += 1
+
+        self._sync_bar_count = warmed
+        return warmed
 
     def on_start(self) -> None:
         for bt in self._bar_types:
@@ -206,9 +249,9 @@ class CrossSectionalPerpStrategy(Strategy):
         self._last_close_row = c_row.copy()
         self._sync_bar_count += 1
 
-        if self._sync_bar_count < 8:
+        if self._sync_bar_count < self._min_warmup_bars:
             return
-        if (self._sync_bar_count - 8) % self.cfg.rebalance_every_bars != 0:
+        if (self._sync_bar_count - self._min_warmup_bars) % self.cfg.rebalance_every_bars != 0:
             return
 
         self._rebalance(c_row)

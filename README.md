@@ -132,12 +132,40 @@ perp-quant nautilus-verify \
   --expected-positions ./runtime_state/expected_positions.json
 ```
 
-### 5. Validate Live `TradingNodeConfig` & Standalone Watchdog
+### 5. Keyless Mainnet Shadow Mode (Zero API Key, \$0 Risk)
+
+Run any factor continuously against **real Binance USD-M Futures Mainnet** public klines, funding rates, and top-of-book `bookTicker` spreads with zero capital at risk and no API key required:
+
+```bash
+# Single tick smoke test (automatically warms up required causal lookback via public REST)
+perp-quant run-shadow \
+  --name funding_carry_slow_72 \
+  --expr "neg(cs_rank(ts_mean(funding_rate, 72)))" \
+  --preset extended \
+  --constitution config/prereg_daily_rebal.yaml \
+  --shadow-dir ./shadow_runs/funding_carry_slow_72 \
+  --expected-positions ./runtime_state/expected_positions.json \
+  --once
+
+# Continuous polling loop (idempotent per closed bar, exports DriftMonitor tickets & fills)
+perp-quant run-shadow \
+  --name funding_carry_slow_72 \
+  --expr "neg(cs_rank(ts_mean(funding_rate, 72)))" \
+  --preset extended \
+  --constitution config/prereg_daily_rebal.yaml \
+  --shadow-dir ./shadow_runs/funding_carry_slow_72 \
+  --expected-positions ./runtime_state/expected_positions.json \
+  --poll-sec 60
+```
+
+Live `CrossSectionalPerpStrategy` now also defaults to `lookback_bars=192`, gates evaluation on `required_warmup_bars(factor_expression)`, and warms up its rolling buffers from Binance public REST automatically inside `build_binance_trading_node(..., warmup=True)`.
+
+### 6. Validate Live `TradingNodeConfig` & Standalone Watchdog
 
 ```bash
 # Dry-run config validation (default: testnet=True)
 perp-quant run-live \
-  --expr "-cs_zscore(ts_mean(funding_rate, 6))" \
+  --expr "neg(cs_rank(ts_mean(funding_rate, 72)))" \
   --symbols BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT \
   --testnet --validate-only
 
@@ -149,9 +177,29 @@ perp-quant run-watchdog \
 
 ---
 
+## Empirical Benchmark (`prereg_daily_54m`, Real Binance 4h Bars, 30 Perps)
+
+Pre-registered daily-rebalanced (`rebalance_every_bars: 6`) evaluation of `funding_carry_slow_72` (`neg(cs_rank(ts_mean(funding_rate, 72)))`) across `2022-06` to `2026-11`:
+
+| Split | Period | Net PnL | Sharpe | 2× Cost Sharpe | Max DD | BTC Beta | DSR | Gate Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| Discovery | `2022-06`..`2025-02` | +92.4% | +1.38 | +1.02 | 31.4% | -0.057 | 0.988 | PASS |
+| Validation | `2025-02`..`2026-01` | +41.5% | +1.99 | +1.55 | 18.0% | -0.064 | 0.971 | PASS |
+| One-Use Holdout | `2026-01`..`2026-11` | +28.7% | +1.38 | +0.93 | 12.4% | -0.119 | 0.906 | **REJECTED** |
+
+Despite consistent positive risk-adjusted returns across all 4.5 years, the one-use Holdout formally stamped `rejected` (`execution_authorized: false`) solely because the weekly bootstrap lower bound (`-1.35e-6` per bar) and BTC-residual bootstrap lower bound (`-3.36e-5` per bar) fell narrowly below zero.
+
+---
+
 ## Docker Deployment
 
-Copy `.env.example` to `.env`, fill in your Binance Testnet keys and alert webhooks, then:
+For keyless Mainnet Shadow Mode (no `.env` or API keys required):
+
+```bash
+docker compose --profile shadow up -d shadow-runner
+```
+
+For live/testnet execution, copy `.env.example` to `.env`, fill in your Binance keys and alert webhooks, then:
 
 ```bash
 docker compose --profile live up -d trading-node watchdog
@@ -166,18 +214,20 @@ The `trading-node` writes `expected_positions.json` into a shared volume mounted
 ```text
 config/
   constitution.yaml          # Read-only outer-loop contract & hard gates
+  prereg_daily_rebal.yaml    # Pre-registered daily-rebalance constitution
   gate.yaml                  # Static path denylist/allowlist (dot=True)
   venues/binance_futures.yaml
 src/perp_quant/
   config.py                  # Pydantic config models, contract hashing & path gate
   data/                      # PerpPanel, StageStore (one-use holdout), synthetic gen, Binance ingestor
-  dsl/                       # Strictly causal operator registry & safe AST validator
+  dsl/                       # Strictly causal operator registry, safe AST validator & warmup helper
   backtest/                  # Vectorized perp engine, DSR/PBO/Bootstrap/Beta/Regime & gates
   loop/                      # Hash-chained ledger, circuit breaker, experience memory, proposer, runner
-  nautilus/                  # CrossSectionalPerpStrategy, BacktestEngine verifier, TradingNode builder
+  nautilus/                  # CrossSectionalPerpStrategy, REST warmup, BacktestEngine verifier, TradingNode
+  shadow/                    # Keyless MainnetShadowRunner using real public klines/funding/bookTicker
   watchdog/                  # Independent Binance REST KillSwitchDaemon & DriftMonitor
   cli.py                     # Unified Typer CLI
-tests/                       # 7 offline pytest suites
+tests/                       # Offline pytest suites
 ```
 
 ---

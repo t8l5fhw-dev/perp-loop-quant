@@ -321,3 +321,30 @@ def compile_and_eval(
     raw = _eval_node(vf.tree.body, fields, mask, panel.shape)
     out = np.broadcast_to(np.asarray(raw, dtype=np.float64), panel.shape).copy()
     return np.where(mask & np.isfinite(out), out, np.nan)
+
+
+def required_warmup_bars(expr: str, min_floor: int = 8) -> int:
+    """Return the minimum number of closed bars needed to evaluate expr without truncation."""
+    vf = FactorASTValidator().validate(expr)
+    max_w = min_floor
+
+    def walk(node: ast.AST) -> None:
+        nonlocal max_w
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            spec = OPERATOR_REGISTRY.get(node.func.id)
+            if spec is not None:
+                for idx in (*spec.window_arg_indices, *spec.lag_arg_indices):
+                    if idx < len(node.args):
+                        val = _is_int_literal(node.args[idx])
+                        if val > max_w:
+                            max_w = val
+            for arg in node.args:
+                walk(arg)
+        elif isinstance(node, ast.BinOp):
+            walk(node.left)
+            walk(node.right)
+        elif isinstance(node, ast.UnaryOp):
+            walk(node.operand)
+
+    walk(vf.tree.body)
+    return min(max_w, MAX_WINDOW)
