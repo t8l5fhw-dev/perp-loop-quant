@@ -189,34 +189,40 @@ def run_cross_sectional_backtest(
             continue
 
         base_w = unit_targets[t - 1]
-        # Record hypothetical unlevered return strictly from prior bars for vol targeting
-        if t >= 6:
-            hist_slice = unit_port_rets[max(1, t - vol_lookback) : t]
-            sigma = float(np.std(hist_slice, ddof=1)) if len(hist_slice) >= 3 else 0.0
-        else:
-            sigma = 0.0
+        unit_port_rets[t] = float(np.dot(base_w, ret_1[t]))
 
-        if sigma > 1e-8:
-            lev = float(np.clip(target_bar_vol / sigma, 0.0, max_lev))
-        else:
-            lev = 1.0 if np.sum(np.abs(base_w)) > 0 else 0.0
+        is_rebalance_bar = (rebal == 1) or ((t - 1) % rebal == 0)
+        if is_rebalance_bar:
+            # Record hypothetical unlevered return strictly from prior bars for vol targeting
+            if t >= 6:
+                hist_slice = unit_port_rets[max(1, t - vol_lookback) : t]
+                sigma = float(np.std(hist_slice, ddof=1)) if len(hist_slice) >= 3 else 0.0
+            else:
+                sigma = 0.0
 
-        w_t = np.clip(base_w * lev, -max_w, max_w)
-        # Re-enforce dollar neutrality after single-name cap
-        pos_sum = float(np.sum(np.maximum(w_t, 0.0)))
-        neg_sum = float(np.sum(np.maximum(-w_t, 0.0)))
-        if pos_sum > 1e-12 and neg_sum > 1e-12:
-            leg = min(pos_sum, neg_sum)
-            w_t = np.where(w_t > 0, w_t * (leg / pos_sum), w_t * (leg / neg_sum))
+            if sigma > 1e-8:
+                lev = float(np.clip(target_bar_vol / sigma, 0.0, max_lev))
+            else:
+                lev = 1.0 if np.sum(np.abs(base_w)) > 0 else 0.0
+
+            w_t = np.clip(base_w * lev, -max_w, max_w)
+            # Re-enforce dollar neutrality after single-name cap
+            pos_sum = float(np.sum(np.maximum(w_t, 0.0)))
+            neg_sum = float(np.sum(np.maximum(-w_t, 0.0)))
+            if pos_sum > 1e-12 and neg_sum > 1e-12:
+                leg = min(pos_sum, neg_sum)
+                w_t = np.where(w_t > 0, w_t * (leg / pos_sum), w_t * (leg / neg_sum))
+            else:
+                w_t = np.zeros(N, dtype=np.float64)
         else:
-            w_t = np.zeros(N, dtype=np.float64)
+            # Hold previous weights between rebalances (closing any symbol that dropped out of PIT mask)
+            w_t = np.where(active_mask[t - 1], prev_w, 0.0)
 
         gross_lev = float(np.sum(np.abs(w_t)))
         if gross_lev > 1e-9:
             bars_traded += 1
 
         eff_weights[t] = w_t
-        unit_port_rets[t] = float(np.dot(base_w, ret_1[t]))
 
         # Mark-price intra-bar worst excursion liquidation check
         worst_ret_per_sym = np.where(w_t >= 0.0, mark_low_ret[t], mark_high_ret[t])

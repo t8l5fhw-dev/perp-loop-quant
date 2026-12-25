@@ -148,3 +148,24 @@ def test_pit_mask_excludes_illiquid_and_delisted_symbols() -> None:
 
     assert np.all(np.isfinite(res.equity_curve))
     assert np.all(res.weights[:, -1] == 0.0)  # DEADUSDT never traded
+
+
+def test_daily_rebalance_cadence_zero_intermediate_turnover() -> None:
+    const = load_constitution().model_copy(deep=True)
+    const.portfolio.rebalance_every_bars = 6
+    venue = load_venue("BINANCE")
+    T, N = 36, 6
+    panel = _make_flat_panel(T=T, N=N, funding_val=0.0)
+    rng = np.random.default_rng(7)
+    # Vary prices slightly so rolling volatility changes on every bar
+    rets = rng.normal(0.0, 0.01, size=(T, N))
+    for t in range(1, T):
+        panel.close[t] = panel.close[t - 1] * (1.0 + rets[t])
+    scores = rng.standard_normal((T, N))
+
+    res = run_cross_sectional_backtest(scores, panel, venue, const, cost_multiplier=1.0, min_active_symbols=2)
+
+    rebal_turnover = [res.turnover[t] for t in range(1, T) if (t - 1) % 6 == 0]
+    inter_turnover = [res.turnover[t] for t in range(1, T) if (t - 1) % 6 != 0]
+    assert any(tv > 0.0 for tv in rebal_turnover)
+    assert all(tv == 0.0 for tv in inter_turnover)

@@ -131,9 +131,10 @@ def run_loop(
     proposer: str = typer.Option("heuristic", "--proposer", help="heuristic or llm"),
     auditor: str = typer.Option("mock", "--auditor", help="mock or llm"),
     campaign_id: str | None = typer.Option(None, "--campaign-id"),
+    constitution: Path | None = typer.Option(None, "--constitution", help="Path to constitution YAML"),
 ) -> None:
     """Run bounded Discovery -> Shortlist -> Validation R&D loop (stops at holdout_ready)."""
-    const = load_constitution()
+    const = load_constitution(constitution)
     venue_cfg = load_venue("BINANCE")
     store = StageStore(data_dir)
 
@@ -196,9 +197,10 @@ def run_loop(
 def unlock_holdout(
     data_dir: Path = typer.Option(..., "--data-dir"),
     campaign_dir: Path = typer.Option(..., "--campaign-dir"),
+    constitution: Path | None = typer.Option(None, "--constitution", help="Path to constitution YAML"),
 ) -> None:
     """Irreversibly unlock the one-use holdout stage and export research-only finding JSON."""
-    const = load_constitution()
+    const = load_constitution(constitution)
     venue_cfg = load_venue("BINANCE")
     store = StageStore(data_dir)
     try:
@@ -223,9 +225,10 @@ def nautilus_verify(
     max_symbols: int = typer.Option(8, "--max-symbols"),
     max_bars: int = typer.Option(120, "--max-bars"),
     expected_positions: Path | None = typer.Option(None, "--expected-positions"),
+    constitution: Path | None = typer.Option(None, "--constitution", help="Path to constitution YAML"),
 ) -> None:
     """Run event-driven NautilusTrader BacktestEngine precision verification."""
-    const = load_constitution()
+    const = load_constitution(constitution)
     venue_cfg = load_venue("BINANCE")
     store = StageStore(data_dir)
     if split not in ("discovery", "validation"):
@@ -257,9 +260,10 @@ def run_live(
     expected_positions: Path = typer.Option(Path("./runtime_state/expected_positions.json"), "--expected-positions"),
     testnet: bool = typer.Option(True, "--testnet/--mainnet"),
     validate_only: bool = typer.Option(False, "--validate-only", help="Validate TradingNodeConfig and exit"),
+    constitution: Path | None = typer.Option(None, "--constitution", help="Path to constitution YAML"),
 ) -> None:
     """Build (and optionally run) a NautilusTrader live TradingNode on Binance USD-M Futures."""
-    const = load_constitution()
+    const = load_constitution(constitution)
     sym_list = tuple(s.strip().upper() for s in symbols.split(",") if s.strip())
     strat_cfg = CrossSectionalPerpConfig(
         venue="BINANCE",
@@ -296,9 +300,10 @@ def run_watchdog(
     state_path: Path = typer.Option(Path("./runtime_state/watchdog_state.json"), "--state-path"),
     expected_positions: Path | None = typer.Option(None, "--expected-positions"),
     testnet: bool = typer.Option(True, "--testnet/--mainnet"),
+    constitution: Path | None = typer.Option(None, "--constitution", help="Path to constitution YAML"),
 ) -> None:
     """Run the standalone Kill Switch risk watchdog independent of the trading engine."""
-    const = load_constitution()
+    const = load_constitution(constitution)
     v = venue.upper()
     if v == "MOCK":
         client = MockWatchdogVenueClient()
@@ -328,9 +333,10 @@ def init_campaign(
     data_dir: Path = typer.Option(..., "--data-dir"),
     campaign_dir: Path = typer.Option(..., "--campaign-dir"),
     campaign_id: str | None = typer.Option(None, "--campaign-id"),
+    constitution: Path | None = typer.Option(None, "--constitution", help="Path to constitution YAML"),
 ) -> None:
     """Initialize a keyless agent-driven research campaign and emit Discovery-only diagnostics."""
-    const = load_constitution()
+    const = load_constitution(constitution)
     venue_cfg = load_venue("BINANCE")
     store = StageStore(data_dir)
     session = AgentCampaignSession(
@@ -353,9 +359,10 @@ def step_trial(
     hypothesis: str = typer.Option(..., "--hypothesis", help="Falsifiable economic hypothesis"),
     rationale: str = typer.Option(..., "--rationale", help="Market microstructure rationale"),
     json_out: bool = typer.Option(False, "--json-out", help="Print structured JSON result"),
+    constitution: Path | None = typer.Option(None, "--constitution", help="Path to constitution YAML"),
 ) -> None:
     """Submit a single agent-proposed factor hypothesis strictly against Discovery."""
-    const = load_constitution()
+    const = load_constitution(constitution)
     venue_cfg = load_venue("BINANCE")
     store = StageStore(data_dir)
     session = AgentCampaignSession(
@@ -397,9 +404,10 @@ def step_trial(
 def finalize_discovery(
     data_dir: Path = typer.Option(..., "--data-dir"),
     campaign_dir: Path = typer.Option(..., "--campaign-dir"),
+    constitution: Path | None = typer.Option(None, "--constitution", help="Path to constitution YAML"),
 ) -> None:
     """Close Discovery, compute CSCV/PBO, freeze shortlist, and evaluate Validation (never opens Holdout)."""
-    const = load_constitution()
+    const = load_constitution(constitution)
     venue_cfg = load_venue("BINANCE")
     store = StageStore(data_dir)
     session = AgentCampaignSession(
@@ -416,9 +424,10 @@ def finalize_discovery(
 def campaign_status(
     campaign_dir: Path = typer.Option(..., "--campaign-dir"),
     data_dir: Path = typer.Option(Path("./data/binance_30_24m"), "--data-dir"),
+    constitution: Path | None = typer.Option(None, "--constitution", help="Path to constitution YAML"),
 ) -> None:
     """Verify ledger chain and display current agent campaign status and ExperienceMemory summary."""
-    const = load_constitution()
+    const = load_constitution(constitution)
     venue_cfg = load_venue("BINANCE")
     store = StageStore(data_dir)
     session = AgentCampaignSession(
