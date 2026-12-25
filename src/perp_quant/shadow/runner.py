@@ -69,6 +69,7 @@ class ShadowState(BaseModel):
     strategy_name: str
     factor_expression: str
     symbols: list[str]
+    universe_mode: str = "static"
     initial_capital: float
     equity: float
     high_water_mark: float
@@ -110,20 +111,24 @@ class MainnetShadowRunner:
         self,
         strategy_name: str,
         factor_expression: str,
-        symbols: list[str],
-        constitution: ConstitutionConfig,
-        venue_cfg: VenueConfig,
-        shadow_dir: Path | str,
+        symbols: list[str] | None = None,
+        constitution: ConstitutionConfig = None,  # type: ignore[assignment]
+        venue_cfg: VenueConfig = None,  # type: ignore[assignment]
+        shadow_dir: Path | str = "./shadow_runs/default",
         certified_sharpe: float = 1.5,
         initial_capital: float = 100_000.0,
         expected_positions_path: Path | str | None = None,
         lookback_bars: int = 192,
+        top_n: int | None = None,
         ingestor: BinanceFuturesIngestor | None = None,
         book_client: BinancePublicBookClient | None = None,
     ):
+        if not symbols and (top_n is None or top_n < 4):
+            raise ValueError("Provide either non-empty symbols or top_n >= 4")
         self.strategy_name = strategy_name
         self.factor_expression = factor_expression
-        self.symbols = [s.upper() for s in symbols]
+        self.top_n = top_n
+        self.symbols = [s.upper() for s in (symbols or [])]
         self.constitution = constitution
         self.venue_cfg = venue_cfg
         self.shadow_dir = Path(shadow_dir)
@@ -153,6 +158,7 @@ class MainnetShadowRunner:
             strategy_name=self.strategy_name,
             factor_expression=self.factor_expression,
             symbols=self.symbols,
+            universe_mode=f"top_{self.top_n}" if self.top_n is not None else "static",
             initial_capital=self.initial_capital,
             equity=self.initial_capital,
             high_water_mark=self.initial_capital,
@@ -175,6 +181,7 @@ class MainnetShadowRunner:
         payload = {
             "venue": "BINANCE",
             "mode": "mainnet_shadow",
+            "universe_mode": state.universe_mode,
             "strategy_name": state.strategy_name,
             "factor_expression": state.factor_expression,
             "leverage": state.last_leverage,
@@ -185,11 +192,11 @@ class MainnetShadowRunner:
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(tmp, self.expected_positions_path)
 
-    def _fetch_closed_panel(self) -> PerpPanel:
+    def _fetch_closed_panel(self, fetch_symbols: list[str]) -> PerpPanel:
         interval = self.constitution.bar_interval
         step_ms = INTERVAL_MS[interval]
         limit = min(max(self.lookback_bars + 2, 20), 500)
-        df = self.ingestor.fetch_universe(symbols=self.symbols, interval=interval, limit=limit)
+        df = self.ingestor.fetch_universe(symbols=fetch_symbols, interval=interval, limit=limit)
         panel = PerpPanel.from_polars(df)
         # Drop the latest bar if it is still open (open_ts + step_ms > now_ms)
         now_ms = int(datetime.now(UTC).timestamp() * 1000)
@@ -235,7 +242,25 @@ class MainnetShadowRunner:
                     drift_action="KEEP",
                     drift_reason="Waiting for next closed bar",
                 )
-        panel = panel_override if panel_override is not None else self._fetch_closed_panel()
+        if panel_override is None:
+            if self.top_n is not None:
+                step_ms = INTERVAL_MS[self.constitution.bar_interval]
+                active_universe = self.ingestor.fetch_top_volume_symbols(
+                    top_n=self.top_n,
+                    min_24h_quote_volume_usd=self.constitution.universe.min_24h_quote_volume_usd,
+                    min_age_ms=self.min_warmup_bars * step_ms,
+                )
+                self.symbols = active_universe
+                state.symbols = active_universe
+                state.universe_mode = f"top_{self.top_n}"
+            else:
+                active_universe = list(self.symbols)
+            fetch_symbols = sorted(set(active_universe) | set(state.positions.keys()))
+            panel = self._fetch_closed_panel(fetch_symbols)
+        else:
+            panel = panel_override
+            active_universe = list(self.symbols) if self.symbols else list(panel.symbols)
+            fetch_symbols = sorted(set(active_universe) | set(state.positions.keys()) | set(panel.symbols))
         if panel.n_bars == 0:
             return ShadowTickReport(
                 status="insufficient_warmup",
@@ -275,7 +300,7 @@ class MainnetShadowRunner:
                 drift_reason="No newly closed bar since last shadow step",
             )
 
-        book = self.book_client.fetch_book_tickers(self.symbols)
+        book = self.book_client.fetch_book_tickers(fetch_symbols)
         half_spreads_bps, avg_spread_bps = self._compute_spread_bps(book)
 
         # Mark existing positions to latest close and settle real funding
@@ -285,7 +310,7 @@ class MainnetShadowRunner:
         funding_pnl_usd = 0.0
         cur_close_map: dict[str, float] = {}
         cur_mark_map: dict[str, float] = {}
-        for sym in self.symbols:
+        for sym in fetch_symbols:
             j = sym_to_j.get(sym)
             if j is None:
                 continue
@@ -333,6 +358,10 @@ class MainnetShadowRunner:
 
         if can_eval and (state.bar_count % rebal_every == 0):
             pit_mask = build_pit_tradable_mask(panel, self.constitution)
+            active_set = set(active_universe)
+            for j, sym in enumerate(panel.symbols):
+                if sym not in active_set:
+                    pit_mask[-1, j] = False
             scores = compile_and_eval(
                 self.factor_expression,
                 panel,
@@ -340,7 +369,7 @@ class MainnetShadowRunner:
                 max_ast_depth=self.constitution.dsl.max_ast_depth,
                 max_ast_nodes=self.constitution.dsl.max_ast_nodes,
             )
-            min_syms = min(self.constitution.universe.min_active_symbols, max(2, panel.n_symbols - 1))
+            min_syms = min(self.constitution.universe.min_active_symbols, max(2, len(active_universe) - 1))
             unit_w = _normalize_dollar_neutral_weights(
                 scores[-1],
                 pit_mask[-1],
@@ -381,6 +410,8 @@ class MainnetShadowRunner:
                 traded_notional = 0.0
                 for j, sym in enumerate(panel.symbols):
                     if sym not in cur_close_map:
+                        if sym in state.positions and abs(state.positions[sym]) > 0:
+                            new_positions[sym] = state.positions[sym]
                         continue
                     px = cur_close_map[sym]
                     target_notional = float(target_w[j]) * state.equity
@@ -412,6 +443,12 @@ class MainnetShadowRunner:
                         )
                     if abs(target_qty) * px >= 1.0:
                         new_positions[sym] = target_qty
+
+                # Preserve any held symbol absent from the panel snapshot altogether
+                panel_sym_set = set(panel.symbols)
+                for sym, qty in state.positions.items():
+                    if sym not in panel_sym_set and abs(qty) > 0:
+                        new_positions[sym] = qty
 
                 state.positions = new_positions
                 state.equity = max(0.0, state.equity - exec_cost_usd)

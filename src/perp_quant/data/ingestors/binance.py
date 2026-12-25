@@ -54,6 +54,10 @@ EXTENDED_BINANCE_UNIVERSE: list[str] = [
     "HBARUSDT", "ICPUSDT", "CRVUSDT", "LDOUSDT", "TIAUSDT",
 ]
 
+EXCLUDED_STABLECOIN_BASES: frozenset[str] = frozenset(
+    {"USDC", "FDUSD", "BUSD", "TUSD", "USDP", "DAI", "USDE", "EUR", "AEUR", "USTC"}
+)
+
 INTERVAL_MS: dict[str, int] = {
     "15m": 15 * 60 * 1000,
     "1h": 60 * 60 * 1000,
@@ -244,6 +248,57 @@ class BinanceFuturesIngestor:
             and s.get("quoteAsset") == quote_asset
             and s.get("status") == "TRADING"
         ]
+
+    def fetch_top_volume_symbols(
+        self,
+        top_n: int = 30,
+        min_24h_quote_volume_usd: float = 5_000_000.0,
+        min_age_ms: int = 0,
+        quote_asset: str = "USDT",
+        exclude_bases: frozenset[str] = EXCLUDED_STABLECOIN_BASES,
+    ) -> list[str]:
+        """Select the top-N liquid active perpetual symbols ranked deterministically by 24h quote volume."""
+        if top_n < 1:
+            raise ValueError(f"top_n must be >= 1, got {top_n}")
+        client, owns = self._client_ctx()
+        try:
+            info = self._get_json(client, "/fapi/v1/exchangeInfo")
+            tickers = self._get_json(client, "/fapi/v1/ticker/24hr")
+        finally:
+            if owns:
+                client.close()
+
+        ref_ms = int(info.get("serverTime") or int(datetime.now(UTC).timestamp() * 1000))
+        eligible: set[str] = set()
+        for s in info.get("symbols", []):
+            if (
+                s.get("contractType") != "PERPETUAL"
+                or s.get("quoteAsset") != quote_asset
+                or s.get("status") != "TRADING"
+            ):
+                continue
+            sym = str(s.get("symbol", ""))
+            if not (sym.isascii() and sym.isalnum()):
+                continue
+            if str(s.get("baseAsset", "")).upper() in exclude_bases:
+                continue
+            if min_age_ms > 0:
+                onboard = int(s.get("onboardDate", 0) or 0)
+                if onboard > 0 and (ref_ms - onboard) < min_age_ms:
+                    continue
+            eligible.add(sym)
+
+        ranked: list[tuple[float, str]] = []
+        for t in tickers:
+            sym = str(t.get("symbol", ""))
+            if sym not in eligible:
+                continue
+            qv = float(t.get("quoteVolume", 0.0) or 0.0)
+            if qv >= min_24h_quote_volume_usd:
+                ranked.append((qv, sym))
+
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        return [sym for _, sym in ranked[:top_n]]
 
     # ---------------- Paginated REST API methods ----------------
 

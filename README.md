@@ -141,7 +141,7 @@ Run any factor continuously against **real Binance USD-M Futures Mainnet** publi
 perp-quant run-shadow \
   --name funding_carry_slow_72 \
   --expr "neg(cs_rank(ts_mean(funding_rate, 72)))" \
-  --preset extended \
+  --top-n 30 \
   --constitution config/prereg_daily_rebal.yaml \
   --shadow-dir ./shadow_runs/funding_carry_slow_72 \
   --expected-positions ./runtime_state/expected_positions.json \
@@ -151,12 +151,14 @@ perp-quant run-shadow \
 perp-quant run-shadow \
   --name funding_carry_slow_72 \
   --expr "neg(cs_rank(ts_mean(funding_rate, 72)))" \
-  --preset extended \
+  --top-n 30 \
   --constitution config/prereg_daily_rebal.yaml \
   --shadow-dir ./shadow_runs/funding_carry_slow_72 \
   --expected-positions ./runtime_state/expected_positions.json \
   --poll-sec 60
 ```
+
+By default, `run-shadow` uses a **deterministic dynamic Top-30 liquid universe** (`--top-n 30`, no hand-picked coins): active ASCII USDT perpetuals excluding stablecoin bases, aged at least the factor's warmup window, filtered by `min_24h_quote_volume_usd`, and ranked by 24h `quoteVolume`. Held symbols that rotate out of Top-N are still fetched, marked to market, and cleanly closed on rebalance. Static `--preset` or explicit `--symbols` remain available as overrides.
 
 Live `CrossSectionalPerpStrategy` now also defaults to `lookback_bars=192`, gates evaluation on `required_warmup_bars(factor_expression)`, and warms up its rolling buffers from Binance public REST automatically inside `build_binance_trading_node(..., warmup=True)`.
 

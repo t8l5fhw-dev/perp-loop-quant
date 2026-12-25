@@ -69,8 +69,8 @@ services:
       - funding_carry_slow_72
       - --expr
       - "neg(cs_rank(ts_mean(funding_rate, 72)))"
-      - --preset
-      - extended
+      - --top-n
+      - "30"
       - --constitution
       - config/prereg_daily_rebal.yaml
       - --shadow-dir

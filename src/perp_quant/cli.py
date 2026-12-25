@@ -82,7 +82,12 @@ def ingest_binance(
     preset: str = typer.Option(
         "default",
         "--preset",
-        help="Universe preset when --symbols is omitted: default (16) or extended (30)",
+        help="Universe preset when --symbols and --top-n are omitted: default (16) or extended (30)",
+    ),
+    top_n: int | None = typer.Option(
+        None,
+        "--top-n",
+        help="Select top-N live liquid USDT perps by 24h volume",
     ),
     start: str = typer.Option("2024-06", "--start", help="Start month (YYYY-MM)"),
     end: str = typer.Option("2025-11", "--end", help="End month (YYYY-MM)"),
@@ -93,15 +98,17 @@ def ingest_binance(
     max_workers: int = typer.Option(6, "--workers", help="Concurrent download threads"),
 ) -> None:
     """Fetch multi-month Binance USD-M Futures history via Vision archives + paginated REST (no API key)."""
+    ingestor = BinanceFuturesIngestor()
     if symbols:
         sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    elif top_n is not None:
+        sym_list = ingestor.fetch_top_volume_symbols(top_n=top_n)
     elif preset.lower() == "extended":
         sym_list = list(EXTENDED_BINANCE_UNIVERSE)
     elif preset.lower() == "default":
         sym_list = list(DEFAULT_BINANCE_UNIVERSE)
     else:
         raise typer.BadParameter("preset must be 'default' or 'extended'")
-    ingestor = BinanceFuturesIngestor()
     console.print(f"Fetching {len(sym_list)} Binance symbols ({start} .. {end}, {interval})...")
     df = ingestor.fetch_history_range(
         symbols=sym_list,
@@ -445,7 +452,16 @@ def run_shadow(
     expr: str = typer.Option("neg(cs_rank(ts_mean(funding_rate, 72)))", "--expr"),
     name: str = typer.Option("funding_carry_slow_72", "--name"),
     symbols: str | None = typer.Option(None, "--symbols", help="Comma-separated Binance symbols"),
-    preset: str = typer.Option("extended", "--preset", help="default (16) or extended (30)"),
+    top_n: int = typer.Option(
+        30,
+        "--top-n",
+        help="Dynamic top-N liquid USDT perps by 24h volume (default: 30; bypassed if --symbols or --preset is set)",
+    ),
+    preset: str | None = typer.Option(
+        None,
+        "--preset",
+        help="Optional static preset: default (16) or extended (30)",
+    ),
     shadow_dir: Path = typer.Option(Path("./shadow_runs/default"), "--shadow-dir"),
     constitution: Path | None = typer.Option(None, "--constitution", help="Path to constitution YAML"),
     certified_sharpe: float = typer.Option(1.38, "--certified-sharpe"),
@@ -457,19 +473,27 @@ def run_shadow(
     """Run keyless Binance Mainnet shadow/paper mode on real public data & bookTicker spreads."""
     const = load_constitution(constitution)
     venue_cfg = load_venue("BINANCE")
+    dynamic_top_n: int | None = None
     if symbols:
         sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
-    elif preset.lower() == "extended":
-        sym_list = list(EXTENDED_BINANCE_UNIVERSE)
-    elif preset.lower() == "default":
-        sym_list = list(DEFAULT_BINANCE_UNIVERSE)
+    elif preset is not None:
+        if preset.lower() == "extended":
+            sym_list = list(EXTENDED_BINANCE_UNIVERSE)
+        elif preset.lower() == "default":
+            sym_list = list(DEFAULT_BINANCE_UNIVERSE)
+        else:
+            raise typer.BadParameter("preset must be 'default' or 'extended'")
     else:
-        raise typer.BadParameter("preset must be 'default' or 'extended'")
+        if top_n < 4:
+            raise typer.BadParameter("top_n must be >= 4")
+        sym_list = []
+        dynamic_top_n = top_n
 
     runner = MainnetShadowRunner(
         strategy_name=name,
         factor_expression=expr,
         symbols=sym_list,
+        top_n=dynamic_top_n,
         constitution=const,
         venue_cfg=venue_cfg,
         shadow_dir=shadow_dir,
@@ -481,7 +505,14 @@ def run_shadow(
         report = runner.step_once()
         console.print_json(report.model_dump_json(indent=2))
     else:
-        console.print(f"Starting Mainnet shadow runner '{name}' for {len(sym_list)} symbols (poll={poll_sec}s)")
+        if dynamic_top_n is not None:
+            console.print(
+                f"Starting Mainnet shadow runner '{name}' for top-{dynamic_top_n} dynamic liquid universe (poll={poll_sec}s)"
+            )
+        else:
+            console.print(
+                f"Starting Mainnet shadow runner '{name}' for {len(sym_list)} symbols (poll={poll_sec}s)"
+            )
         runner.run_forever(poll_interval_sec=poll_sec)
 
 

@@ -8,8 +8,10 @@ from pathlib import Path
 
 import httpx
 import numpy as np
+import polars as pl
 
 from perp_quant.config import load_constitution, load_venue
+from perp_quant.data.ingestors.binance import BinanceFuturesIngestor
 from perp_quant.data.schema import PerpPanel
 from perp_quant.data.synthetic import generate_synthetic_perp_dataset
 from perp_quant.dsl.validator import required_warmup_bars
@@ -253,4 +255,136 @@ def test_shadow_runner_run_forever_survives_transient_error(tmp_path: Path, monk
     monkeypatch.setattr(runner, "step_once", fake_step_once)
     runner.run_forever(poll_interval_sec=0, max_ticks=2)
     assert calls["count"] == 2
+
+
+def test_fetch_top_volume_symbols_filters_and_ranks() -> None:
+    server_ms = 1_800_000_000_000
+    min_age_ms = 12 * 86_400_000
+    old_onboard = server_ms - 30 * 86_400_000
+    young_onboard = server_ms - 2 * 86_400_000
+
+    exchange_info = {
+        "serverTime": server_ms,
+        "symbols": [
+            {"symbol": "BTCUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "BTC", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "ETHUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "ETH", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "SOLUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "SOL", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "AAVEUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "AAVE", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "LOWVOLUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "LOWVOL", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "YOUNGUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "YOUNG", "status": "TRADING", "onboardDate": young_onboard},
+            {"symbol": "USDCUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "USDC", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "FDUSDUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "FDUSD", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "BTCUSDT_261225", "contractType": "CURRENT_QUARTER", "quoteAsset": "USDT", "baseAsset": "BTC", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "BTCUSDC", "contractType": "PERPETUAL", "quoteAsset": "USDC", "baseAsset": "BTC", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "PAUSEDUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "PAUSED", "status": "BREAK", "onboardDate": old_onboard},
+            {"symbol": "\u00e9USDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "NONASCII", "status": "TRADING", "onboardDate": old_onboard},
+        ],
+    }
+    tickers = [
+        {"symbol": "ETHUSDT", "quoteVolume": "900000000"},
+        {"symbol": "BTCUSDT", "quoteVolume": "1500000000"},
+        {"symbol": "SOLUSDT", "quoteVolume": "500000000"},
+        {"symbol": "AAVEUSDT", "quoteVolume": "50000000"},
+        {"symbol": "LOWVOLUSDT", "quoteVolume": "4999999"},
+        {"symbol": "YOUNGUSDT", "quoteVolume": "2000000000"},
+        {"symbol": "USDCUSDT", "quoteVolume": "5000000000"},
+        {"symbol": "FDUSDUSDT", "quoteVolume": "3000000000"},
+        {"symbol": "BTCUSDT_261225", "quoteVolume": "4000000000"},
+        {"symbol": "BTCUSDC", "quoteVolume": "4000000000"},
+        {"symbol": "PAUSEDUSDT", "quoteVolume": "4000000000"},
+        {"symbol": "\u00e9USDT", "quoteVolume": "4000000000"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v1/exchangeInfo":
+            return httpx.Response(200, json=exchange_info)
+        if request.url.path == "/fapi/v1/ticker/24hr":
+            return httpx.Response(200, json=tickers)
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        ing = BinanceFuturesIngestor(client=client)
+        top3 = ing.fetch_top_volume_symbols(
+            top_n=3,
+            min_24h_quote_volume_usd=5_000_000.0,
+            min_age_ms=min_age_ms,
+        )
+    assert top3 == ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+
+
+def test_shadow_runner_dynamic_top_n_rotation_closes_dropped_position(tmp_path: Path) -> None:
+    store = generate_synthetic_perp_dataset(tmp_path / "data", n_bars=300, n_symbols=11, seed=99)
+    full_df = pl.read_parquet(tmp_path / "data" / "discovery.parquet")
+    all_symbols = sorted(full_df.get_column("symbol").unique().to_list())
+    dropped_sym = all_symbols[0]
+    active_top = all_symbols[1:]  # 10 active symbols; dropped_sym rotated out
+
+    unique_ts = full_df.get_column("ts").unique().sort().to_list()
+    prev_ts = int(unique_ts[-2])
+
+    const = load_constitution(Path("config/prereg_daily_rebal.yaml"))
+    venue = load_venue("BINANCE")
+    shadow_dir = tmp_path / "shadow_rotate"
+    shadow_dir.mkdir(parents=True, exist_ok=True)
+    expected_pos_path = tmp_path / "expected_positions.json"
+
+    seeded = ShadowState(
+        strategy_name="funding_carry_slow_72",
+        factor_expression="neg(cs_rank(ts_mean(funding_rate, 72)))",
+        symbols=all_symbols,
+        universe_mode="top_10",
+        initial_capital=100_000.0,
+        equity=100_000.0,
+        high_water_mark=100_000.0,
+        positions={dropped_sym: 100.0},
+        last_close_prices={dropped_sym: 100.0},
+        last_bar_ts_ms=prev_ts,
+        bar_count=6,  # divisible by rebalance_every_bars=6
+    )
+    (shadow_dir / "shadow_state.json").write_text(seeded.model_dump_json(indent=2), encoding="utf-8")
+
+    requested: dict[str, list[str]] = {}
+
+    class FakeIngestor:
+        def fetch_top_volume_symbols(self, **kwargs):
+            return list(active_top)
+
+        def fetch_universe(self, symbols: list[str], interval: str = "4h", limit: int = 500) -> pl.DataFrame:
+            requested["symbols"] = list(symbols)
+            return full_df.filter(pl.col("symbol").is_in(symbols))
+
+    book_client = _make_mock_book_client(all_symbols, half_spread_bps=2.0)
+    runner = MainnetShadowRunner(
+        strategy_name="funding_carry_slow_72",
+        factor_expression="neg(cs_rank(ts_mean(funding_rate, 72)))",
+        top_n=10,
+        constitution=const,
+        venue_cfg=venue,
+        shadow_dir=shadow_dir,
+        expected_positions_path=expected_pos_path,
+        ingestor=FakeIngestor(),  # type: ignore[arg-type]
+        book_client=book_client,
+    )
+    report = runner.step_once()
+    assert report.status == "stepped"
+    assert report.rebalanced is True
+    assert dropped_sym in requested["symbols"]
+
+    new_state = ShadowState.model_validate_json((shadow_dir / "shadow_state.json").read_text(encoding="utf-8"))
+    assert dropped_sym not in new_state.positions
+    assert new_state.universe_mode == "top_10"
+    assert new_state.symbols == active_top
+
+    fills = [json.loads(line) for line in (shadow_dir / "shadow_fills.jsonl").read_text().splitlines()]
+    closing_fills = [f for f in fills if f["symbol"] == dropped_sym]
+    assert len(closing_fills) == 1
+    assert closing_fills[0]["side"] == "SELL"
+    assert abs(closing_fills[0]["delta_qty"] + 100.0) < 1e-9
+
+    exp_payload = json.loads(expected_pos_path.read_text(encoding="utf-8"))
+    assert exp_payload["universe_mode"] == "top_10"
+    assert dropped_sym not in exp_payload["positions"]
+
+    book_client._client.close()  # type: ignore[union-attr]
+
 
