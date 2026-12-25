@@ -102,6 +102,7 @@ class ShadowTickReport(BaseModel):
     rebalanced: bool
     drift_action: str
     drift_reason: str
+    replayed_bars: int = 0
 
 
 class MainnetShadowRunner:
@@ -282,7 +283,12 @@ class MainnetShadowRunner:
         latest_ts = int(panel.timestamps[-1])
         bar_iso = datetime.fromtimestamp(latest_ts / 1000.0, tz=UTC).isoformat()
 
-        if state.last_bar_ts_ms is not None and latest_ts <= state.last_bar_ts_ms:
+        if state.last_bar_ts_ms is None:
+            target_indices = [panel.n_bars - 1]
+        else:
+            target_indices = [i for i in range(panel.n_bars) if int(panel.timestamps[i]) > state.last_bar_ts_ms]
+
+        if not target_indices:
             return ShadowTickReport(
                 status="noop_same_bar",
                 bar_ts_ms=latest_ts,
@@ -298,10 +304,37 @@ class MainnetShadowRunner:
                 rebalanced=False,
                 drift_action="KEEP",
                 drift_reason="No newly closed bar since last shadow step",
+                replayed_bars=0,
             )
 
         book = self.book_client.fetch_book_tickers(fetch_symbols)
         half_spreads_bps, avg_spread_bps = self._compute_spread_bps(book)
+
+        last_report: ShadowTickReport | None = None
+        for idx in target_indices:
+            sub_panel = panel if idx == panel.n_bars - 1 else panel.slice_bars(0, idx + 1)
+            last_report = self._process_bar(
+                state=state,
+                panel=sub_panel,
+                active_universe=active_universe,
+                fetch_symbols=fetch_symbols,
+                half_spreads_bps=half_spreads_bps,
+                avg_spread_bps=avg_spread_bps,
+            )
+        assert last_report is not None
+        return last_report.model_copy(update={"replayed_bars": len(target_indices)})
+
+    def _process_bar(
+        self,
+        state: ShadowState,
+        panel: PerpPanel,
+        active_universe: list[str],
+        fetch_symbols: list[str],
+        half_spreads_bps: dict[str, float],
+        avg_spread_bps: float,
+    ) -> ShadowTickReport:
+        latest_ts = int(panel.timestamps[-1])
+        bar_iso = datetime.fromtimestamp(latest_ts / 1000.0, tz=UTC).isoformat()
 
         # Mark existing positions to latest close and settle real funding
         sym_to_j = {s: j for j, s in enumerate(panel.symbols)}
@@ -500,6 +533,7 @@ class MainnetShadowRunner:
             rebalanced=rebalanced,
             drift_action=drift.action,
             drift_reason=drift.reason,
+            replayed_bars=1,
         )
         self._append_jsonl(self.equity_path, report.model_dump())
         return report
@@ -513,9 +547,9 @@ class MainnetShadowRunner:
                 if ticks == 0 or report.status != "noop_same_bar":
                     print(
                         f"[{now_iso}] status={report.status} bar={report.bar_iso} "
-                        f"equity={report.equity:.2f} pos={report.n_positions} "
-                        f"rebalanced={report.rebalanced} spread_bps={report.avg_spread_bps:.2f} "
-                        f"drift={report.drift_action}",
+                        f"replayed={report.replayed_bars} equity={report.equity:.2f} "
+                        f"pos={report.n_positions} rebalanced={report.rebalanced} "
+                        f"spread_bps={report.avg_spread_bps:.2f} drift={report.drift_action}",
                         flush=True,
                     )
             except Exception as exc:

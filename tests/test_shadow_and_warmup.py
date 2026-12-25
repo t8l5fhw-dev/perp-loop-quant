@@ -388,3 +388,48 @@ def test_shadow_runner_dynamic_top_n_rotation_closes_dropped_position(tmp_path: 
     book_client._client.close()  # type: ignore[union-attr]
 
 
+def test_shadow_runner_replays_missed_bars_chronologically(tmp_path: Path) -> None:
+    store = generate_synthetic_perp_dataset(tmp_path / "data", n_bars=300, n_symbols=10, seed=77)
+    panel = store.load_stage("discovery")
+    const = load_constitution(Path("config/prereg_daily_rebal.yaml"))
+    venue = load_venue("BINANCE")
+    shadow_dir = tmp_path / "shadow_replay"
+
+    book_client = _make_mock_book_client(panel.symbols, half_spread_bps=2.0)
+    runner = MainnetShadowRunner(
+        strategy_name="funding_carry_slow_72",
+        factor_expression="neg(cs_rank(ts_mean(funding_rate, 72)))",
+        symbols=panel.symbols,
+        constitution=const,
+        venue_cfg=venue,
+        shadow_dir=shadow_dir,
+        book_client=book_client,
+    )
+
+    # Initial tick enters on bar index 99 (bar_count=0 -> rebalances)
+    r1 = runner.step_once(panel_override=panel.slice_bars(0, 100))
+    assert r1.status == "stepped"
+    assert r1.rebalanced is True
+    assert r1.replayed_bars == 1
+    state_after_1 = ShadowState.model_validate_json((shadow_dir / "shadow_state.json").read_text(encoding="utf-8"))
+    assert state_after_1.bar_count == 1
+
+    # Simulate waking up 7 bars later across the daily rebalance boundary (bar_count=6)
+    r_catchup = runner.step_once(panel_override=panel.slice_bars(0, 107))
+    assert r_catchup.status == "stepped"
+    assert r_catchup.replayed_bars == 7
+
+    final_state = ShadowState.model_validate_json((shadow_dir / "shadow_state.json").read_text(encoding="utf-8"))
+    assert final_state.bar_count == 8
+    assert final_state.last_bar_ts_ms == int(panel.timestamps[106])
+
+    equity_rows = [json.loads(line) for line in (shadow_dir / "shadow_equity.jsonl").read_text().splitlines()]
+    assert len(equity_rows) == 8
+    assert [row["bar_ts_ms"] for row in equity_rows] == [int(t) for t in panel.timestamps[99:107]]
+    rebal_flags = [row["rebalanced"] for row in equity_rows]
+    assert rebal_flags == [True, False, False, False, False, False, True, False]
+
+    book_client._client.close()  # type: ignore[union-attr]
+
+
+
