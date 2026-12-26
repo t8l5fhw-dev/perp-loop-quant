@@ -455,7 +455,17 @@ def run_shadow(
     top_n: int = typer.Option(
         30,
         "--top-n",
-        help="Dynamic top-N liquid USDT perps by 24h volume (default: 30; bypassed if --symbols or --preset is set)",
+        help="Dynamic top-N liquid USDT perps (default: 30; bypassed if --symbols or --preset is set)",
+    ),
+    vol_days: int = typer.Option(
+        14,
+        "--vol-days",
+        help="Rolling median daily volume window in days for Top-N ranking (1 = 24h ticker)",
+    ),
+    hysteresis: int = typer.Option(
+        5,
+        "--hysteresis",
+        help="Rank buffer above top-N to retain incumbent universe members",
     ),
     preset: str | None = typer.Option(
         None,
@@ -494,6 +504,8 @@ def run_shadow(
         factor_expression=expr,
         symbols=sym_list,
         top_n=dynamic_top_n,
+        volume_window_days=vol_days,
+        hysteresis_buffer=hysteresis,
         constitution=const,
         venue_cfg=venue_cfg,
         shadow_dir=shadow_dir,
@@ -507,7 +519,7 @@ def run_shadow(
     else:
         if dynamic_top_n is not None:
             console.print(
-                f"Starting Mainnet shadow runner '{name}' for top-{dynamic_top_n} dynamic liquid universe (poll={poll_sec}s)"
+                f"Starting Mainnet shadow runner '{name}' for top-{dynamic_top_n} dynamic liquid universe (med={vol_days}d, hysteresis=+{hysteresis}, poll={poll_sec}s)"
             )
         else:
             console.print(

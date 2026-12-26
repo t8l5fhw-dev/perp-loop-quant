@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 import polars as pl
 
 from perp_quant.data.schema import REQUIRED_COLUMNS
@@ -180,6 +181,26 @@ def align_pit_universe(frames: list[pl.DataFrame]) -> pl.DataFrame:
     return aligned
 
 
+def _apply_rank_hysteresis(
+    ranked_syms: list[str],
+    top_n: int,
+    incumbents: list[str] | None,
+    hysteresis_buffer: int,
+) -> list[str]:
+    if not incumbents or hysteresis_buffer <= 0:
+        return ranked_syms[:top_n]
+    keep_limit = top_n + hysteresis_buffer
+    inc_set = {s.upper() for s in incumbents}
+    rank_map = {sym: idx + 1 for idx, sym in enumerate(ranked_syms)}
+    kept = [sym for sym in ranked_syms[:keep_limit] if sym in inc_set][:top_n]
+    kept_set = set(kept)
+    needed = top_n - len(kept)
+    additions = [sym for sym in ranked_syms if sym not in kept_set][:needed]
+    selected = kept + additions
+    selected.sort(key=lambda sym: rank_map[sym])
+    return selected
+
+
 class BinanceFuturesIngestor:
     """Fetches Binance USD-M Perpetual Futures data via Vision archives and/or paginated REST API."""
 
@@ -256,49 +277,114 @@ class BinanceFuturesIngestor:
         min_age_ms: int = 0,
         quote_asset: str = "USDT",
         exclude_bases: frozenset[str] = EXCLUDED_STABLECOIN_BASES,
+        volume_window_days: int = 14,
+        incumbents: list[str] | None = None,
+        hysteresis_buffer: int = 5,
+        max_workers: int = 10,
     ) -> list[str]:
-        """Select the top-N liquid active perpetual symbols ranked deterministically by 24h quote volume."""
+        """Select top-N liquid active perpetual symbols by rolling median daily volume with rank hysteresis."""
         if top_n < 1:
             raise ValueError(f"top_n must be >= 1, got {top_n}")
         client, owns = self._client_ctx()
         try:
             info = self._get_json(client, "/fapi/v1/exchangeInfo")
             tickers = self._get_json(client, "/fapi/v1/ticker/24hr")
+
+            ref_ms = int(info.get("serverTime") or int(datetime.now(UTC).timestamp() * 1000))
+            eligible: set[str] = set()
+            for s in info.get("symbols", []):
+                if (
+                    s.get("contractType") != "PERPETUAL"
+                    or s.get("quoteAsset") != quote_asset
+                    or s.get("status") != "TRADING"
+                ):
+                    continue
+                sym = str(s.get("symbol", ""))
+                if not (sym.isascii() and sym.isalnum()):
+                    continue
+                if str(s.get("baseAsset", "")).upper() in exclude_bases:
+                    continue
+                if min_age_ms > 0:
+                    onboard = int(s.get("onboardDate", 0) or 0)
+                    if onboard > 0 and (ref_ms - onboard) < min_age_ms:
+                        continue
+                eligible.add(sym)
+
+            ranked_24h: list[tuple[float, str]] = []
+            for t in tickers:
+                sym = str(t.get("symbol", ""))
+                if sym not in eligible:
+                    continue
+                qv = float(t.get("quoteVolume", 0.0) or 0.0)
+                if qv >= min_24h_quote_volume_usd:
+                    ranked_24h.append((qv, sym))
+
+            ranked_24h.sort(key=lambda item: (-item[0], item[1]))
+            if volume_window_days <= 1:
+                return _apply_rank_hysteresis(
+                    [sym for _, sym in ranked_24h],
+                    top_n=top_n,
+                    incumbents=incumbents,
+                    hysteresis_buffer=hysteresis_buffer,
+                )
+
+            pool_size = max(top_n * 3, top_n + hysteresis_buffer + 30, 90)
+            cand_syms: list[str] = [sym for _, sym in ranked_24h[:pool_size]]
+            seen = set(cand_syms)
+            if incumbents:
+                for raw in incumbents:
+                    sym = raw.upper()
+                    if sym in eligible and sym not in seen:
+                        cand_syms.append(sym)
+                        seen.add(sym)
+
+            limit = min(volume_window_days + 2, 100)
+            min_closed = min(volume_window_days, 7)
+
+            def _score_symbol(http_client: httpx.Client, sym: str) -> tuple[float, str] | None:
+                rows = self._get_json(
+                    http_client,
+                    "/fapi/v1/klines",
+                    {"symbol": sym, "interval": "1d", "limit": limit},
+                )
+                closed = [row for row in rows if int(row[0]) + 86_400_000 <= ref_ms][-volume_window_days:]
+                if len(closed) < min_closed:
+                    return None
+                med_qv = float(np.median([float(row[7]) for row in closed]))
+                if med_qv < min_24h_quote_volume_usd:
+                    return None
+                return (med_qv, sym)
+
+            scored: list[tuple[float, str]] = []
+            if self._client is not None or max_workers <= 1 or len(cand_syms) <= 1:
+                for sym in cand_syms:
+                    res = _score_symbol(client, sym)
+                    if res is not None:
+                        scored.append(res)
+            else:
+                limits = httpx.Limits(
+                    max_connections=max_workers + 4,
+                    max_keepalive_connections=max_workers,
+                )
+                with httpx.Client(timeout=self.timeout, limits=limits) as pooled:
+                    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        futs = [pool.submit(_score_symbol, pooled, sym) for sym in cand_syms]
+                        for fut in as_completed(futs):
+                            res = fut.result()
+                            if res is not None:
+                                scored.append(res)
         finally:
             if owns:
                 client.close()
 
-        ref_ms = int(info.get("serverTime") or int(datetime.now(UTC).timestamp() * 1000))
-        eligible: set[str] = set()
-        for s in info.get("symbols", []):
-            if (
-                s.get("contractType") != "PERPETUAL"
-                or s.get("quoteAsset") != quote_asset
-                or s.get("status") != "TRADING"
-            ):
-                continue
-            sym = str(s.get("symbol", ""))
-            if not (sym.isascii() and sym.isalnum()):
-                continue
-            if str(s.get("baseAsset", "")).upper() in exclude_bases:
-                continue
-            if min_age_ms > 0:
-                onboard = int(s.get("onboardDate", 0) or 0)
-                if onboard > 0 and (ref_ms - onboard) < min_age_ms:
-                    continue
-            eligible.add(sym)
-
-        ranked: list[tuple[float, str]] = []
-        for t in tickers:
-            sym = str(t.get("symbol", ""))
-            if sym not in eligible:
-                continue
-            qv = float(t.get("quoteVolume", 0.0) or 0.0)
-            if qv >= min_24h_quote_volume_usd:
-                ranked.append((qv, sym))
-
-        ranked.sort(key=lambda item: (-item[0], item[1]))
-        return [sym for _, sym in ranked[:top_n]]
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        ranked_syms = [sym for _, sym in scored]
+        return _apply_rank_hysteresis(
+            ranked_syms,
+            top_n=top_n,
+            incumbents=incumbents,
+            hysteresis_buffer=hysteresis_buffer,
+        )
 
     # ---------------- Paginated REST API methods ----------------
 

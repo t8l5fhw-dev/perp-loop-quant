@@ -308,6 +308,7 @@ def test_fetch_top_volume_symbols_filters_and_ranks() -> None:
             top_n=3,
             min_24h_quote_volume_usd=5_000_000.0,
             min_age_ms=min_age_ms,
+            volume_window_days=1,
         )
     assert top3 == ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 
@@ -430,6 +431,85 @@ def test_shadow_runner_replays_missed_bars_chronologically(tmp_path: Path) -> No
     assert rebal_flags == [True, False, False, False, False, False, True, False]
 
     book_client._client.close()  # type: ignore[union-attr]
+
+
+def test_fetch_top_volume_symbols_14d_median_and_hysteresis() -> None:
+    day_ms = 86_400_000
+    server_ms = 1_800_000_000_000 + 12 * 3_600_000
+    old_onboard = server_ms - 60 * day_ms
+
+    # Closed daily bar open timestamps (14 days ending before server_ms)
+    last_closed_open = ((server_ms // day_ms) - 1) * day_ms
+    closed_opens = [last_closed_open - (13 - i) * day_ms for i in range(14)]
+
+    def make_klines(vols: list[float]) -> list[list]:
+        return [
+            [ts, "1", "1", "1", "1", "1", ts + day_ms - 1, f"{v:.1f}"]
+            for ts, v in zip(closed_opens, vols, strict=True)
+        ]
+
+    # PUMPCOINUSDT has a huge 1-day spike ($900M) but $2M median over 14d
+    daily_vols = {
+        "BTCUSDT": [10_000_000_000.0] * 14,
+        "ETHUSDT": [5_000_000_000.0] * 14,
+        "SOLUSDT": [1_000_000_000.0] * 14,
+        "XRPUSDT": [400_000_000.0] * 14,
+        "ADAUSDT": [200_000_000.0] * 14,
+        "DOGEUSDT": [100_000_000.0] * 14,
+        "PUMPCOINUSDT": [2_000_000.0] * 13 + [900_000_000.0],
+    }
+
+    exchange_info = {
+        "serverTime": server_ms,
+        "symbols": [
+            {
+                "symbol": sym,
+                "contractType": "PERPETUAL",
+                "quoteAsset": "USDT",
+                "baseAsset": sym.replace("USDT", ""),
+                "status": "TRADING",
+                "onboardDate": old_onboard,
+            }
+            for sym in daily_vols
+        ],
+    }
+    tickers = [
+        {"symbol": sym, "quoteVolume": f"{vols[-1]:.1f}"}
+        for sym, vols in daily_vols.items()
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v1/exchangeInfo":
+            return httpx.Response(200, json=exchange_info)
+        if request.url.path == "/fapi/v1/ticker/24hr":
+            return httpx.Response(200, json=tickers)
+        if request.url.path == "/fapi/v1/klines":
+            sym = request.url.params["symbol"]
+            return httpx.Response(200, json=make_klines(daily_vols[sym]))
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        ing = BinanceFuturesIngestor(client=client)
+        # Without incumbents: PUMPCOINUSDT spike rejected; strict top 3 selected
+        no_inc = ing.fetch_top_volume_symbols(
+            top_n=3,
+            min_24h_quote_volume_usd=5_000_000.0,
+            volume_window_days=14,
+            hysteresis_buffer=2,
+        )
+        assert no_inc == ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+
+        # With incumbents [BTC (1), ADA (5), DOGE (6)], keep_limit=5:
+        # BTC & ADA stay; DOGE (rank 6) exits; ETH (rank 2) enters
+        with_inc = ing.fetch_top_volume_symbols(
+            top_n=3,
+            min_24h_quote_volume_usd=5_000_000.0,
+            volume_window_days=14,
+            incumbents=["BTCUSDT", "ADAUSDT", "DOGEUSDT"],
+            hysteresis_buffer=2,
+        )
+        assert with_inc == ["BTCUSDT", "ETHUSDT", "ADAUSDT"]
+
 
 
 

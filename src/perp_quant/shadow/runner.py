@@ -121,6 +121,8 @@ class MainnetShadowRunner:
         expected_positions_path: Path | str | None = None,
         lookback_bars: int = 192,
         top_n: int | None = None,
+        volume_window_days: int = 14,
+        hysteresis_buffer: int = 5,
         ingestor: BinanceFuturesIngestor | None = None,
         book_client: BinancePublicBookClient | None = None,
     ):
@@ -129,6 +131,8 @@ class MainnetShadowRunner:
         self.strategy_name = strategy_name
         self.factor_expression = factor_expression
         self.top_n = top_n
+        self.volume_window_days = volume_window_days
+        self.hysteresis_buffer = hysteresis_buffer
         self.symbols = [s.upper() for s in (symbols or [])]
         self.constitution = constitution
         self.venue_cfg = venue_cfg
@@ -246,13 +250,31 @@ class MainnetShadowRunner:
         if panel_override is None:
             if self.top_n is not None:
                 step_ms = INTERVAL_MS[self.constitution.bar_interval]
-                active_universe = self.ingestor.fetch_top_volume_symbols(
-                    top_n=self.top_n,
-                    min_24h_quote_volume_usd=self.constitution.universe.min_24h_quote_volume_usd,
-                    min_age_ms=self.min_warmup_bars * step_ms,
+                rebal_every = self.constitution.portfolio.rebalance_every_bars
+                now_ms = int(datetime.now(UTC).timestamp() * 1000)
+                multi_bar_gap = (
+                    state.last_bar_ts_ms is not None
+                    and (now_ms - state.last_bar_ts_ms) >= 2 * step_ms
                 )
-                self.symbols = active_universe
-                state.symbols = active_universe
+                needs_refresh = (
+                    not state.symbols
+                    or (state.bar_count % rebal_every == 0)
+                    or multi_bar_gap
+                )
+                if needs_refresh:
+                    active_universe = self.ingestor.fetch_top_volume_symbols(
+                        top_n=self.top_n,
+                        min_24h_quote_volume_usd=self.constitution.universe.min_24h_quote_volume_usd,
+                        min_age_ms=self.min_warmup_bars * step_ms,
+                        volume_window_days=self.volume_window_days,
+                        incumbents=state.symbols if state.symbols else None,
+                        hysteresis_buffer=self.hysteresis_buffer,
+                    )
+                    self.symbols = active_universe
+                    state.symbols = active_universe
+                else:
+                    active_universe = list(state.symbols)
+                    self.symbols = active_universe
                 state.universe_mode = f"top_{self.top_n}"
             else:
                 active_universe = list(self.symbols)
