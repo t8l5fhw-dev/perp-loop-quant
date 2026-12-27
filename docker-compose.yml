@@ -70,9 +70,11 @@ services:
       - --expr
       - "neg(cs_rank(ts_mean(funding_rate, 72)))"
       - --top-n
-      - "30"
+      - "60"
+      - --hysteresis
+      - "8"
       - --constitution
-      - config/prereg_daily_rebal.yaml
+      - config/prereg_invvol_daily.yaml
       - --shadow-dir
       - /app/shadow_runs/funding_carry_slow_72
       - --expected-positions

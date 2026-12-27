@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import numpy as np
 
-from perp_quant.backtest.engine import run_cross_sectional_backtest
+from perp_quant.backtest.engine import (
+    _normalize_dollar_neutral_weights,
+    compute_causal_asset_vols,
+    run_cross_sectional_backtest,
+)
 from perp_quant.config import load_constitution, load_venue
 from perp_quant.data.schema import PerpPanel
 
@@ -169,3 +173,50 @@ def test_daily_rebalance_cadence_zero_intermediate_turnover() -> None:
     inter_turnover = [res.turnover[t] for t in range(1, T) if (t - 1) % 6 != 0]
     assert any(tv > 0.0 for tv in rebal_turnover)
     assert all(tv == 0.0 for tv in inter_turnover)
+
+
+def test_inverse_vol_weighting_downweights_high_vol_asset() -> None:
+    const = load_constitution().model_copy(deep=True)
+    const.portfolio.weighting_scheme = "inverse_vol"
+    const.portfolio.asset_vol_lookback_bars = 30
+    const.portfolio.max_single_weight = 0.40
+    const.portfolio.long_short_quantile = 0.40
+    venue = load_venue("BINANCE")
+
+    T, N = 80, 10
+    panel = _make_flat_panel(T=T, N=N, funding_val=0.0)
+    rng = np.random.default_rng(123)
+    # Peers have ~1% bar std; asset 9 (top long score) has ~4% bar std
+    scales = np.full(N, 0.01)
+    scales[9] = 0.04
+    rets = rng.normal(0.0, scales, size=(T, N))
+    for t in range(1, T):
+        panel.close[t] = np.maximum(1.0, panel.close[t - 1] * (1.0 + rets[t]))
+        panel.mark_price[t] = panel.close[t]
+        panel.mark_low[t] = panel.close[t] * 0.99
+        panel.mark_high[t] = panel.close[t] * 1.01
+
+    vols = compute_causal_asset_vols(panel.ret_1, lookback=30)
+    assert np.all(np.isfinite(vols))
+    scores_row = np.arange(N, dtype=np.float64)  # Long leg: indices 6,7,8,9; Short leg: 0,1,2,3
+    valid_row = np.ones(N, dtype=bool)
+    w = _normalize_dollar_neutral_weights(
+        scores_row,
+        valid_row,
+        quantile=0.40,
+        max_single_weight=0.40,
+        min_active_symbols=6,
+        asset_vols=vols[-1],
+    )
+
+    peer_med = float(np.median(w[6:9]))
+    assert w[9] > 0.0
+    assert w[9] < 0.5 * peer_med
+    assert abs(float(np.sum(np.maximum(w, 0.0))) - float(np.sum(np.maximum(-w, 0.0)))) < 1e-9
+    assert abs(float(np.sum(np.abs(w))) - 1.0) < 1e-9
+
+    scores = np.tile(scores_row, (T, 1))
+    res = run_cross_sectional_backtest(scores, panel, venue, const, min_active_symbols=6)
+    assert np.all(np.isfinite(res.equity_curve))
+    assert np.all(np.isfinite(res.weights))
+

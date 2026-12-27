@@ -27,6 +27,8 @@ class PortfolioConfig(BaseModel):
     rebalance_every_bars: int = Field(ge=1)
     long_short_quantile: float = Field(gt=0, le=0.5)
     vol_lookback_bars: int = Field(ge=6, default=42)
+    weighting_scheme: Literal["equal", "inverse_vol"] = "equal"
+    asset_vol_lookback_bars: int = Field(ge=6, default=42)
 
 
 class DSLConfig(BaseModel):

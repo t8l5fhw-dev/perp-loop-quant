@@ -221,6 +221,8 @@ def run_nautilus_precision_backtest(
         max_single_weight=constitution.portfolio.max_single_weight,
         long_short_quantile=constitution.portfolio.long_short_quantile,
         vol_lookback_bars=constitution.portfolio.vol_lookback_bars,
+        weighting_scheme=constitution.portfolio.weighting_scheme,
+        asset_vol_lookback_bars=constitution.portfolio.asset_vol_lookback_bars,
         lookback_bars=192,
         max_ast_depth=constitution.dsl.max_ast_depth,
         max_ast_nodes=constitution.dsl.max_ast_nodes,

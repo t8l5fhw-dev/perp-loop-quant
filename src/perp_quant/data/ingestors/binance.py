@@ -720,6 +720,14 @@ class BinanceFuturesIngestor:
         symbols: list[str],
         interval: str = "4h",
         limit: int = 500,
+        max_workers: int = 8,
     ) -> pl.DataFrame:
-        frames = [self.fetch_symbol(sym, interval=interval, limit=limit) for sym in symbols]
+        if self._client is not None or max_workers <= 1 or len(symbols) <= 1:
+            frames = [self.fetch_symbol(sym, interval=interval, limit=limit) for sym in symbols]
+        else:
+            frames = []
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futs = [pool.submit(self.fetch_symbol, sym, interval, limit) for sym in symbols]
+                for fut in as_completed(futs):
+                    frames.append(fut.result())
         return align_pit_universe(frames)

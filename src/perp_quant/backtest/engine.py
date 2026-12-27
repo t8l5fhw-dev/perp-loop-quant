@@ -60,12 +60,36 @@ def build_pit_tradable_mask(
     )
 
 
+def compute_causal_asset_vols(ret_1: np.ndarray, lookback: int = 42) -> np.ndarray:
+    """Compute strictly causal rolling per-asset return std (data <= t only)."""
+    T, N = ret_1.shape
+    out = np.full((T, N), np.nan, dtype=np.float64)
+    for t in range(T):
+        start = max(0, t - lookback + 1)
+        win = ret_1[start : t + 1]
+        finite = np.isfinite(win)
+        cnt = np.sum(finite, axis=0)
+        mean = np.sum(np.where(finite, win, 0.0), axis=0) / np.maximum(cnt, 1)
+        diff = np.where(finite, win - mean[None, :], 0.0)
+        var = np.sum(diff * diff, axis=0) / np.maximum(cnt - 1, 1)
+        sd = np.sqrt(np.maximum(var, 0.0))
+        valid = (cnt >= 3) & np.isfinite(sd) & (sd > 1e-6)
+        row = np.where(valid, sd, np.nan)
+        if np.any(valid):
+            med_v = float(np.median(row[valid]))
+        else:
+            med_v = 0.02
+        out[t] = np.where(valid, row, med_v)
+    return out
+
+
 def _normalize_dollar_neutral_weights(
     scores_row: np.ndarray,
     valid_row: np.ndarray,
     quantile: float,
     max_single_weight: float,
     min_active_symbols: int,
+    asset_vols: np.ndarray | None = None,
 ) -> np.ndarray:
     """Convert cross-sectional scores into dollar-neutral weights with sum(|w|) <= 1."""
     N = len(scores_row)
@@ -87,9 +111,31 @@ def _normalize_dollar_neutral_weights(
     short_idx = idx[order[:k]]
     long_idx = idx[order[-k:]]
 
-    # Equal-weight within legs, target +0.5 long / -0.5 short before leverage scaling
-    w[long_idx] = 0.5 / len(long_idx)
-    w[short_idx] = -0.5 / len(short_idx)
+    if asset_vols is None:
+        # Equal-weight within legs, target +0.5 long / -0.5 short before leverage scaling
+        w[long_idx] = 0.5 / len(long_idx)
+        w[short_idx] = -0.5 / len(short_idx)
+    else:
+        active_vols = asset_vols[idx]
+        finite_active = active_vols[np.isfinite(active_vols) & (active_vols > 0)]
+        med_v = float(np.median(finite_active)) if finite_active.size > 0 else 0.02
+        vol_floor = max(1e-4, 0.5 * med_v)
+
+        v_l = np.where(
+            np.isfinite(asset_vols[long_idx]) & (asset_vols[long_idx] > 0),
+            asset_vols[long_idx],
+            med_v,
+        )
+        inv_l = 1.0 / np.maximum(v_l, vol_floor)
+        w[long_idx] = 0.5 * (inv_l / float(np.sum(inv_l)))
+
+        v_s = np.where(
+            np.isfinite(asset_vols[short_idx]) & (asset_vols[short_idx] > 0),
+            asset_vols[short_idx],
+            med_v,
+        )
+        inv_s = 1.0 / np.maximum(v_s, vol_floor)
+        w[short_idx] = -0.5 * (inv_s / float(np.sum(inv_s)))
 
     # Cap per-symbol weight within unlevered unit-gross vector (scaled proportionally to max_single_weight)
     # Note: max_single_weight is enforced cleanly on effective weights after leverage scaling too.
@@ -147,6 +193,12 @@ def run_cross_sectional_backtest(
             0.0,
         )
 
+    asset_vols_mat = (
+        compute_causal_asset_vols(panel.ret_1, lookback=constitution.portfolio.asset_vol_lookback_bars)
+        if constitution.portfolio.weighting_scheme == "inverse_vol"
+        else None
+    )
+
     # Step 1: Compute target unlevered dollar-neutral weights at each bar t (using data <= t)
     unit_targets = np.zeros((T, N), dtype=np.float64)
     rebal = constitution.portfolio.rebalance_every_bars
@@ -159,6 +211,7 @@ def run_cross_sectional_backtest(
                 quantile=constitution.portfolio.long_short_quantile,
                 max_single_weight=constitution.portfolio.max_single_weight,
                 min_active_symbols=min_syms,
+                asset_vols=(asset_vols_mat[t] if asset_vols_mat is not None else None),
             )
         unit_targets[t] = last_target
 

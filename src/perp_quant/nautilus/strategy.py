@@ -30,7 +30,7 @@ from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId, Symbo
 from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.trading.strategy import Strategy
 
-from perp_quant.backtest.engine import _normalize_dollar_neutral_weights
+from perp_quant.backtest.engine import _normalize_dollar_neutral_weights, compute_causal_asset_vols
 from perp_quant.data.schema import PerpPanel
 from perp_quant.dsl.validator import compile_and_eval, required_warmup_bars
 
@@ -76,6 +76,8 @@ class CrossSectionalPerpConfig(StrategyConfig, frozen=True):
     max_single_weight: float = 0.20
     long_short_quantile: float = 0.30
     vol_lookback_bars: int = 42
+    weighting_scheme: str = "equal"
+    asset_vol_lookback_bars: int = 42
     lookback_bars: int = 192
     max_ast_depth: int = 5
     max_ast_nodes: int = 25
@@ -330,12 +332,18 @@ class CrossSectionalPerpStrategy(Strategy):
             max_ast_nodes=self.cfg.max_ast_nodes,
         )
         n = len(self.instrument_ids)
+        asset_vols = (
+            compute_causal_asset_vols(panel.ret_1, lookback=self.cfg.asset_vol_lookback_bars)[-1]
+            if self.cfg.weighting_scheme == "inverse_vol"
+            else None
+        )
         unit_w = _normalize_dollar_neutral_weights(
             scores[-1],
             pit_mask[-1],
             quantile=self.cfg.long_short_quantile,
             max_single_weight=self.cfg.max_single_weight,
             min_active_symbols=min(2, n),
+            asset_vols=asset_vols,
         )
         if float(np.sum(np.abs(unit_w))) < 1e-9:
             return

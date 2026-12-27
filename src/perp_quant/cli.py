@@ -284,6 +284,8 @@ def run_live(
         max_single_weight=const.portfolio.max_single_weight,
         long_short_quantile=const.portfolio.long_short_quantile,
         vol_lookback_bars=const.portfolio.vol_lookback_bars,
+        weighting_scheme=const.portfolio.weighting_scheme,
+        asset_vol_lookback_bars=const.portfolio.asset_vol_lookback_bars,
         execution_mode=execution_mode,
         expected_positions_path=str(expected_positions),
     )

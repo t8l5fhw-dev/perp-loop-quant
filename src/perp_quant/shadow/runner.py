@@ -19,7 +19,11 @@ import httpx
 import numpy as np
 from pydantic import BaseModel, Field
 
-from perp_quant.backtest.engine import _normalize_dollar_neutral_weights, build_pit_tradable_mask
+from perp_quant.backtest.engine import (
+    _normalize_dollar_neutral_weights,
+    build_pit_tradable_mask,
+    compute_causal_asset_vols,
+)
 from perp_quant.config import ConstitutionConfig, VenueConfig
 from perp_quant.data.ingestors.binance import BINANCE_FAPI_BASE, INTERVAL_MS, BinanceFuturesIngestor
 from perp_quant.data.schema import PerpPanel
@@ -425,12 +429,20 @@ class MainnetShadowRunner:
                 max_ast_nodes=self.constitution.dsl.max_ast_nodes,
             )
             min_syms = min(self.constitution.universe.min_active_symbols, max(2, len(active_universe) - 1))
+            asset_vols = (
+                compute_causal_asset_vols(
+                    panel.ret_1, lookback=self.constitution.portfolio.asset_vol_lookback_bars
+                )[-1]
+                if self.constitution.portfolio.weighting_scheme == "inverse_vol"
+                else None
+            )
             unit_w = _normalize_dollar_neutral_weights(
                 scores[-1],
                 pit_mask[-1],
                 quantile=self.constitution.portfolio.long_short_quantile,
                 max_single_weight=self.constitution.portfolio.max_single_weight,
                 min_active_symbols=min_syms,
+                asset_vols=asset_vols,
             )
 
             if float(np.sum(np.abs(unit_w))) > 1e-9:
