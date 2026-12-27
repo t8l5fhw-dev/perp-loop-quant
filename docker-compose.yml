@@ -66,9 +66,9 @@ services:
     command:
       - run-shadow
       - --name
-      - funding_carry_slow_72
+      - risk_adj_mom_120
       - --expr
-      - "neg(cs_rank(ts_mean(funding_rate, 72)))"
+      - "cs_rank(ts_ret(close, 120) / (ts_std(ret_1, 120) + 0.005))"
       - --top-n
       - "60"
       - --hysteresis
@@ -76,7 +76,7 @@ services:
       - --constitution
       - config/prereg_invvol_daily.yaml
       - --shadow-dir
-      - /app/shadow_runs/funding_carry_slow_72
+      - /app/shadow_runs/top60_invvol
       - --expected-positions
       - /app/runtime_state/expected_positions.json
       - --poll-sec
