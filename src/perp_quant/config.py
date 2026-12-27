@@ -76,6 +76,7 @@ class WatchdogConfig(BaseModel):
 
 class ConstitutionConfig(BaseModel):
     bar_interval: Literal["15m", "1h", "4h", "1d"] = "4h"
+    trading_days_per_year: int | None = Field(default=None, ge=100, le=366)
     universe: UniverseConfig
     portfolio: PortfolioConfig
     dsl: DSLConfig
@@ -85,6 +86,8 @@ class ConstitutionConfig(BaseModel):
 
     @property
     def bars_per_year(self) -> int:
+        if self.trading_days_per_year is not None:
+            return int(round(self.trading_days_per_year * (24.0 / self.bar_hours)))
         mapping = {"15m": 365 * 96, "1h": 365 * 24, "4h": 365 * 6, "1d": 365}
         return mapping[self.bar_interval]
 

@@ -15,6 +15,10 @@ from perp_quant.data.ingestors.binance import (
     EXTENDED_BINANCE_UNIVERSE,
     BinanceFuturesIngestor,
 )
+from perp_quant.data.ingestors.tradfi import (
+    DEFAULT_TRADFI_SYMBOL_MAP,
+    YahooTradFiIngestor,
+)
 from perp_quant.data.splits import HoldoutAlreadySpentError, StageStore
 from perp_quant.data.synthetic import generate_synthetic_perp_dataset
 from perp_quant.loop.proposer import (
@@ -590,6 +594,43 @@ def run_shadow(
                 f"Starting Mainnet shadow runner '{name}' for {len(sym_list)} symbols (poll={poll_sec}s)"
             )
         runner.run_forever(poll_interval_sec=poll_sec)
+
+
+@app.command("ingest-tradfi")
+def ingest_tradfi(
+    out: Path = typer.Option(..., "--out", help="Output directory for staged daily parquet store"),
+    range_str: str = typer.Option("10y", "--range", help="Yahoo Finance lookback range (e.g. 5y, 10y, max)"),
+    symbols: str | None = typer.Option(
+        None,
+        "--symbols",
+        help="Optional comma-separated Binance symbol subset (defaults to all 42 TradFi symbols)",
+    ),
+    max_workers: int = typer.Option(8, "--workers", help="Concurrent download threads"),
+) -> None:
+    """Fetch keyless multi-year daily adjusted TradFi history mapped to Binance TRADIFI_PERPETUAL symbols."""
+    if symbols:
+        wanted = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+        unknown = [s for s in wanted if s not in DEFAULT_TRADFI_SYMBOL_MAP]
+        if unknown:
+            raise typer.BadParameter(f"Unknown TradFi symbols: {unknown}")
+        sym_map = {s: DEFAULT_TRADFI_SYMBOL_MAP[s] for s in wanted}
+    else:
+        sym_map = dict(DEFAULT_TRADFI_SYMBOL_MAP)
+
+    console.print(f"Fetching {len(sym_map)} TradFi symbols from Yahoo Finance (range={range_str}, 1d)...")
+    ingestor = YahooTradFiIngestor()
+    df = ingestor.fetch_universe(symbol_map=sym_map, range_str=range_str, max_workers=max_workers)
+    store = StageStore.materialize(df, output_dir=out, venue="BINANCE", bar_interval="1d")
+    manifest = store.load_manifest()
+    table = Table(title="TradFi Historical Dataset Materialized (1d)")
+    table.add_column("Split")
+    table.add_column("Rows", justify="right")
+    table.add_column("Bars", justify="right")
+    table.add_column("SHA-256 (prefix)")
+    for name, meta in manifest.splits.items():
+        table.add_row(name, str(meta.row_count), str(meta.n_bars), meta.sha256[:16])
+    console.print(table)
+    console.print(f"[green]Total rows:[/green] {df.height} -> {store.root_dir}")
 
 
 if __name__ == "__main__":
