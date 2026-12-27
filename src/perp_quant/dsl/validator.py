@@ -348,3 +348,13 @@ def required_warmup_bars(expr: str, min_floor: int = 8) -> int:
 
     walk(vf.tree.body)
     return min(max_w, MAX_WINDOW)
+
+
+def required_warmup_bars_for_sleeves(
+    default_expr: str,
+    sleeve_factors: dict[str, str] | None = None,
+    min_floor: int = 8,
+) -> int:
+    """Return the maximum warmup bar requirement across the default expression and all sleeve factors."""
+    exprs = [default_expr] + [e for e in (sleeve_factors or {}).values() if e]
+    return max(required_warmup_bars(e, min_floor=min_floor) for e in exprs)

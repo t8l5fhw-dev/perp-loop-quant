@@ -30,6 +30,7 @@ class PortfolioConfig(BaseModel):
     weighting_scheme: Literal["equal", "inverse_vol"] = "equal"
     asset_vol_lookback_bars: int = Field(ge=6, default=42)
     sleeve_weights: dict[str, float] = Field(default_factory=dict)
+    sleeve_factors: dict[str, str] = Field(default_factory=dict)
 
 
 class DSLConfig(BaseModel):

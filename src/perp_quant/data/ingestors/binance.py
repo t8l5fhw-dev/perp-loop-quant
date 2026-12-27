@@ -59,6 +59,21 @@ EXCLUDED_STABLECOIN_BASES: frozenset[str] = frozenset(
     {"USDC", "FDUSD", "BUSD", "TUSD", "USDP", "DAI", "USDE", "EUR", "AEUR", "USTC"}
 )
 
+EXCLUDED_TRADFI_BASES: frozenset[str] = frozenset(
+    {
+        # Leveraged & inverse ETFs (compounding decay / mirror exposure)
+        "SOXL", "SOXS", "TQQQ", "SQQQ", "KORU", "SNXX", "MUU",
+        "NVDL", "NVD", "NVDD", "NVDX", "NVDU",
+        "MSTU", "MSTX", "MSTZ", "TSLL", "TSLQ", "TSLZ",
+        "CONL", "SPXL", "SPXS", "UPRO", "SPXU",
+        "UVXY", "SVXY", "LABU", "LABD", "FNGU", "FNGD",
+        "TMF", "TMV", "BOIL", "KOLD", "AGQ", "ZSL", "UGL", "GLL",
+        "YINN", "YANG",
+        # Duplicate issuer ticker (SKHYNIX is the primary deeper contract)
+        "SKHY",
+    }
+)
+
 # Note: Binance Futures API spells TradFi perpetuals as "TRADIFI_PERPETUAL".
 PERPETUAL_CONTRACT_TYPES: dict[str, tuple[str, ...]] = {
     "crypto": ("PERPETUAL",),
@@ -286,7 +301,7 @@ class BinanceFuturesIngestor:
         min_24h_quote_volume_usd: float = 5_000_000.0,
         min_age_ms: int = 0,
         quote_asset: str = "USDT",
-        exclude_bases: frozenset[str] = EXCLUDED_STABLECOIN_BASES,
+        exclude_bases: frozenset[str] | None = None,
         volume_window_days: int = 14,
         incumbents: list[str] | None = None,
         hysteresis_buffer: int = 5,
@@ -299,6 +314,14 @@ class BinanceFuturesIngestor:
         if asset_class not in PERPETUAL_CONTRACT_TYPES:
             raise ValueError(f"Unsupported asset_class: {asset_class}")
         allowed_contracts = PERPETUAL_CONTRACT_TYPES[asset_class]
+        if exclude_bases is None:
+            effective_exclude = (
+                EXCLUDED_STABLECOIN_BASES | EXCLUDED_TRADFI_BASES
+                if asset_class in ("tradfi", "all")
+                else EXCLUDED_STABLECOIN_BASES
+            )
+        else:
+            effective_exclude = exclude_bases
         client, owns = self._client_ctx()
         try:
             info = self._get_json(client, "/fapi/v1/exchangeInfo")
@@ -316,7 +339,7 @@ class BinanceFuturesIngestor:
                 sym = str(s.get("symbol", ""))
                 if not (sym.isascii() and sym.isalnum()):
                     continue
-                if str(s.get("baseAsset", "")).upper() in exclude_bases:
+                if str(s.get("baseAsset", "")).upper() in effective_exclude:
                     continue
                 if min_age_ms > 0:
                     onboard = int(s.get("onboardDate", 0) or 0)

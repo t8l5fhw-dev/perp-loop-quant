@@ -18,6 +18,7 @@ import numpy as np
 
 from perp_quant.config import ConstitutionConfig, VenueConfig
 from perp_quant.data.schema import PerpPanel
+from perp_quant.dsl.validator import compile_and_eval
 
 
 @dataclass
@@ -217,6 +218,47 @@ def compute_sleeve_neutral_weights(
     else:
         w[:] = 0.0
     return w
+
+
+def eval_multi_sleeve_scores(
+    panel: PerpPanel,
+    pit_mask: np.ndarray,
+    default_expr: str,
+    asset_classes: dict[str, str] | None = None,
+    sleeve_factors: dict[str, str] | None = None,
+    max_ast_depth: int = 5,
+    max_ast_nodes: int = 25,
+) -> np.ndarray:
+    """Evaluate factor expressions independently inside each asset-class sleeve's PIT mask."""
+    if not sleeve_factors or not asset_classes:
+        return compile_and_eval(
+            default_expr,
+            panel,
+            pit_mask=pit_mask,
+            max_ast_depth=max_ast_depth,
+            max_ast_nodes=max_ast_nodes,
+        )
+
+    combined = np.full(panel.shape, np.nan, dtype=np.float64)
+    sleeve_cols: dict[str, list[int]] = {}
+    for j, sym in enumerate(panel.symbols):
+        cls = asset_classes.get(sym, "crypto")
+        sleeve_cols.setdefault(cls, []).append(j)
+
+    for sleeve, cols in sleeve_cols.items():
+        expr = sleeve_factors.get(sleeve) or default_expr
+        sleeve_pit = np.zeros_like(pit_mask, dtype=bool)
+        sleeve_pit[:, cols] = pit_mask[:, cols]
+        s_scores = compile_and_eval(
+            expr,
+            panel,
+            pit_mask=sleeve_pit,
+            max_ast_depth=max_ast_depth,
+            max_ast_nodes=max_ast_nodes,
+        )
+        combined[:, cols] = s_scores[:, cols]
+
+    return combined
 
 
 def run_cross_sectional_backtest(

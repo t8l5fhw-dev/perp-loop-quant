@@ -500,6 +500,16 @@ def run_shadow(
         "--crypto-n",
         help="Multi-asset mode: top-N Binance crypto perpetual contracts (paired with --tradfi-n)",
     ),
+    tradfi_expr: str | None = typer.Option(
+        None,
+        "--tradfi-expr",
+        help="Optional independent factor expression for the tradfi sleeve",
+    ),
+    crypto_expr: str | None = typer.Option(
+        None,
+        "--crypto-expr",
+        help="Optional independent factor expression for the crypto sleeve",
+    ),
     preset: str | None = typer.Option(
         None,
         "--preset",
@@ -540,6 +550,12 @@ def run_shadow(
         sym_list = []
         dynamic_top_n = top_n
 
+    sleeve_factors_override: dict[str, str] = {}
+    if tradfi_expr:
+        sleeve_factors_override["tradfi"] = tradfi_expr
+    if crypto_expr:
+        sleeve_factors_override["crypto"] = crypto_expr
+
     runner = MainnetShadowRunner(
         strategy_name=name,
         factor_expression=expr,
@@ -547,6 +563,7 @@ def run_shadow(
         top_n=dynamic_top_n,
         tradfi_n=dyn_tradfi_n,
         crypto_n=dyn_crypto_n,
+        sleeve_factors=sleeve_factors_override or None,
         volume_window_days=vol_days,
         hysteresis_buffer=hysteresis,
         constitution=const,

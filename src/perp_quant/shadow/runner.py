@@ -24,11 +24,12 @@ from perp_quant.backtest.engine import (
     build_pit_tradable_mask,
     compute_causal_asset_vols,
     compute_sleeve_neutral_weights,
+    eval_multi_sleeve_scores,
 )
 from perp_quant.config import ConstitutionConfig, VenueConfig
 from perp_quant.data.ingestors.binance import BINANCE_FAPI_BASE, INTERVAL_MS, BinanceFuturesIngestor
 from perp_quant.data.schema import PerpPanel
-from perp_quant.dsl.validator import compile_and_eval, required_warmup_bars
+from perp_quant.dsl.validator import required_warmup_bars_for_sleeves
 from perp_quant.watchdog.drift_monitor import DriftMonitor
 
 
@@ -75,6 +76,7 @@ class ShadowState(BaseModel):
     factor_expression: str
     symbols: list[str]
     asset_classes: dict[str, str] = Field(default_factory=dict)
+    sleeve_factors: dict[str, str] = Field(default_factory=dict)
     universe_mode: str = "static"
     initial_capital: float
     equity: float
@@ -130,6 +132,7 @@ class MainnetShadowRunner:
         tradfi_n: int | None = None,
         crypto_n: int | None = None,
         asset_classes: dict[str, str] | None = None,
+        sleeve_factors: dict[str, str] | None = None,
         volume_window_days: int = 14,
         hysteresis_buffer: int = 5,
         ingestor: BinanceFuturesIngestor | None = None,
@@ -144,6 +147,9 @@ class MainnetShadowRunner:
         self.tradfi_n = tradfi_n
         self.crypto_n = crypto_n
         self._initial_asset_classes = dict(asset_classes or {})
+        self.sleeve_factors = dict(constitution.portfolio.sleeve_factors)
+        if sleeve_factors:
+            self.sleeve_factors.update(sleeve_factors)
         self.volume_window_days = volume_window_days
         self.hysteresis_buffer = hysteresis_buffer
         self.symbols = [s.upper() for s in (symbols or [])]
@@ -154,8 +160,10 @@ class MainnetShadowRunner:
         self.certified_sharpe = certified_sharpe
         self.initial_capital = initial_capital
         self.expected_positions_path = Path(expected_positions_path) if expected_positions_path else None
-        self.lookback_bars = max(lookback_bars, required_warmup_bars(factor_expression, min_floor=8) + 8)
-        self.min_warmup_bars = required_warmup_bars(factor_expression, min_floor=8)
+        self.min_warmup_bars = required_warmup_bars_for_sleeves(
+            factor_expression, self.sleeve_factors, min_floor=8
+        )
+        self.lookback_bars = max(lookback_bars, self.min_warmup_bars + 8)
 
         self.ingestor = ingestor or BinanceFuturesIngestor()
         self.book_client = book_client or BinancePublicBookClient()
@@ -183,6 +191,7 @@ class MainnetShadowRunner:
             factor_expression=self.factor_expression,
             symbols=self.symbols,
             asset_classes=dict(self._initial_asset_classes),
+            sleeve_factors=dict(self.sleeve_factors),
             universe_mode=mode,
             initial_capital=self.initial_capital,
             equity=self.initial_capital,
@@ -208,6 +217,7 @@ class MainnetShadowRunner:
             "mode": "mainnet_shadow",
             "universe_mode": state.universe_mode,
             "sleeve_weights": dict(self.constitution.portfolio.sleeve_weights),
+            "sleeve_factors": dict(self.sleeve_factors),
             "asset_classes": {
                 sym: state.asset_classes.get(sym, "crypto")
                 for sym in state.positions
@@ -475,10 +485,13 @@ class MainnetShadowRunner:
             for j, sym in enumerate(panel.symbols):
                 if sym not in active_set:
                     pit_mask[-1, j] = False
-            scores = compile_and_eval(
-                self.factor_expression,
-                panel,
+            state.sleeve_factors = dict(self.sleeve_factors)
+            scores = eval_multi_sleeve_scores(
+                panel=panel,
                 pit_mask=pit_mask,
+                default_expr=self.factor_expression,
+                asset_classes=state.asset_classes,
+                sleeve_factors=self.sleeve_factors,
                 max_ast_depth=self.constitution.dsl.max_ast_depth,
                 max_ast_nodes=self.constitution.dsl.max_ast_nodes,
             )

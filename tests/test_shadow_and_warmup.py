@@ -594,6 +594,85 @@ def test_sleeve_neutral_weights_enforces_70_30_tradfi_crypto_split() -> None:
     assert abs(float(np.sum(np.abs(w))) - 1.0) < 1e-9
 
 
+def test_tradfi_universe_excludes_leveraged_etfs_and_duplicates() -> None:
+    server_ms = 1_800_000_000_000
+    old_onboard = server_ms - 60 * 86_400_000
+    exchange_info = {
+        "serverTime": server_ms,
+        "symbols": [
+            {"symbol": "SOXLUSDT", "contractType": "TRADIFI_PERPETUAL", "quoteAsset": "USDT", "baseAsset": "SOXL", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "SOXSUSDT", "contractType": "TRADIFI_PERPETUAL", "quoteAsset": "USDT", "baseAsset": "SOXS", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "TQQQUSDT", "contractType": "TRADIFI_PERPETUAL", "quoteAsset": "USDT", "baseAsset": "TQQQ", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "KORUUSDT", "contractType": "TRADIFI_PERPETUAL", "quoteAsset": "USDT", "baseAsset": "KORU", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "SKHYUSDT", "contractType": "TRADIFI_PERPETUAL", "quoteAsset": "USDT", "baseAsset": "SKHY", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "NVDAUSDT", "contractType": "TRADIFI_PERPETUAL", "quoteAsset": "USDT", "baseAsset": "NVDA", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "XAUUSDT", "contractType": "TRADIFI_PERPETUAL", "quoteAsset": "USDT", "baseAsset": "XAU", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "SPCXUSDT", "contractType": "TRADIFI_PERPETUAL", "quoteAsset": "USDT", "baseAsset": "SPCX", "status": "TRADING", "onboardDate": old_onboard},
+        ],
+    }
+    tickers = [
+        {"symbol": "SOXLUSDT", "quoteVolume": "900000000"},
+        {"symbol": "SOXSUSDT", "quoteVolume": "800000000"},
+        {"symbol": "TQQQUSDT", "quoteVolume": "700000000"},
+        {"symbol": "KORUUSDT", "quoteVolume": "600000000"},
+        {"symbol": "SKHYUSDT", "quoteVolume": "500000000"},
+        {"symbol": "NVDAUSDT", "quoteVolume": "80000000"},
+        {"symbol": "XAUUSDT", "quoteVolume": "60000000"},
+        {"symbol": "SPCXUSDT", "quoteVolume": "40000000"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v1/exchangeInfo":
+            return httpx.Response(200, json=exchange_info)
+        if request.url.path == "/fapi/v1/ticker/24hr":
+            return httpx.Response(200, json=tickers)
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        ing = BinanceFuturesIngestor(client=client)
+        syms = ing.fetch_top_volume_symbols(
+            top_n=3,
+            min_24h_quote_volume_usd=2_000_000.0,
+            volume_window_days=1,
+            asset_class="tradfi",
+        )
+    assert syms == ["NVDAUSDT", "XAUUSDT", "SPCXUSDT"]
+
+
+def test_eval_multi_sleeve_scores_evaluates_independent_sleeve_factors(tmp_path: Path) -> None:
+    from perp_quant.backtest.engine import eval_multi_sleeve_scores
+
+    store = generate_synthetic_perp_dataset(tmp_path / "data", n_bars=60, n_symbols=6, seed=11)
+    panel = store.load_stage("discovery")
+    # Force monotonically increasing closes across columns [0..5] on the last bar
+    panel.close[-1] = np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0], dtype=np.float64)
+    pit_mask = np.ones(panel.shape, dtype=bool)
+    asset_classes = {
+        panel.symbols[0]: "tradfi",
+        panel.symbols[1]: "tradfi",
+        panel.symbols[2]: "tradfi",
+        panel.symbols[3]: "crypto",
+        panel.symbols[4]: "crypto",
+        panel.symbols[5]: "crypto",
+    }
+    scores = eval_multi_sleeve_scores(
+        panel=panel,
+        pit_mask=pit_mask,
+        default_expr="cs_rank(close)",
+        asset_classes=asset_classes,
+        sleeve_factors={
+            "tradfi": "neg(cs_rank(close))",  # lower close gets higher score inside tradfi
+            "crypto": "cs_rank(close)",       # higher close gets higher score inside crypto
+        },
+    )
+    last = scores[-1]
+    assert last[0] > last[1] > last[2]  # tradfi reversed ranking
+    assert last[5] > last[4] > last[3]  # crypto ascending ranking
+    # Each sleeve is ranked strictly within its own 3 symbols (same absolute score magnitude set)
+    np.testing.assert_allclose(np.sort(np.abs(last[:3])), np.sort(np.abs(last[3:])))
+
+
+
 
 
 
