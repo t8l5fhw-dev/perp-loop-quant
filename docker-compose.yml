@@ -69,14 +69,16 @@ services:
       - risk_adj_mom_120
       - --expr
       - "cs_rank(ts_ret(close, 120) / (ts_std(ret_1, 120) + 0.005))"
-      - --top-n
-      - "60"
+      - --tradfi-n
+      - "20"
+      - --crypto-n
+      - "10"
       - --hysteresis
-      - "8"
+      - "5"
       - --constitution
-      - config/prereg_invvol_daily.yaml
+      - config/prereg_multi_asset.yaml
       - --shadow-dir
-      - /app/shadow_runs/top60_invvol
+      - /app/shadow_runs/multi_asset_70_30
       - --expected-positions
       - /app/runtime_state/expected_positions.json
       - --poll-sec
