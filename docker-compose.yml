@@ -78,7 +78,7 @@ services:
       - --constitution
       - config/prereg_multi_asset.yaml
       - --shadow-dir
-      - /app/shadow_runs/multi_asset_70_30
+      - /app/shadow_runs/multi_asset_clean_70_30
       - --expected-positions
       - /app/runtime_state/expected_positions.json
       - --poll-sec

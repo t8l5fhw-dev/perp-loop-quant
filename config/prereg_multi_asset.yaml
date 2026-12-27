@@ -21,6 +21,9 @@ portfolio:
   sleeve_weights:
     tradfi: 0.70
     crypto: 0.30
+  sleeve_factors:
+    tradfi: "cs_rank(ts_ret(close, 120) / (ts_std(ret_1, 120) + 0.005))"
+    crypto: "cs_rank(ts_ret(close, 120) / (ts_std(ret_1, 120) + 0.005))"
 
 dsl:
   max_ast_depth: 5
