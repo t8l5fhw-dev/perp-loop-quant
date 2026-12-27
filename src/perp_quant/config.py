@@ -29,6 +29,7 @@ class PortfolioConfig(BaseModel):
     vol_lookback_bars: int = Field(ge=6, default=42)
     weighting_scheme: Literal["equal", "inverse_vol"] = "equal"
     asset_vol_lookback_bars: int = Field(ge=6, default=42)
+    sleeve_weights: dict[str, float] = Field(default_factory=dict)
 
 
 class DSLConfig(BaseModel):

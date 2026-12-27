@@ -89,6 +89,16 @@ def ingest_binance(
         "--top-n",
         help="Select top-N live liquid USDT perps by 24h volume",
     ),
+    tradfi_n: int | None = typer.Option(
+        None,
+        "--tradfi-n",
+        help="Select top-N Binance TRADIFI_PERPETUAL equity/ETF/commodity contracts",
+    ),
+    crypto_n: int | None = typer.Option(
+        None,
+        "--crypto-n",
+        help="Select top-N Binance crypto perpetual contracts (paired with --tradfi-n)",
+    ),
     start: str = typer.Option("2024-06", "--start", help="Start month (YYYY-MM)"),
     end: str = typer.Option("2025-11", "--end", help="End month (YYYY-MM)"),
     interval: str = typer.Option("4h", "--interval", help="Bar interval (15m, 1h, 4h, 1d)"),
@@ -99,8 +109,15 @@ def ingest_binance(
 ) -> None:
     """Fetch multi-month Binance USD-M Futures history via Vision archives + paginated REST (no API key)."""
     ingestor = BinanceFuturesIngestor()
+    asset_classes: dict[str, str] | None = None
     if symbols:
         sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    elif tradfi_n is not None or crypto_n is not None:
+        sym_list, asset_classes = ingestor.fetch_multi_asset_universe(
+            tradfi_n=tradfi_n or 0,
+            crypto_n=crypto_n or 0,
+            min_24h_quote_volume_usd=2_000_000.0,
+        )
     elif top_n is not None:
         sym_list = ingestor.fetch_top_volume_symbols(top_n=top_n)
     elif preset.lower() == "extended":
@@ -120,6 +137,10 @@ def ingest_binance(
         max_workers=max_workers,
     )
     store = StageStore.materialize(df, output_dir=out, venue="BINANCE", bar_interval=interval)
+    if asset_classes is not None:
+        (store.root_dir / "asset_classes.json").write_text(
+            json.dumps(asset_classes, indent=2, sort_keys=True), encoding="utf-8"
+        )
     manifest = store.load_manifest()
     table = Table(title="Binance Historical Dataset Materialized")
     table.add_column("Split")
@@ -469,6 +490,16 @@ def run_shadow(
         "--hysteresis",
         help="Rank buffer above top-N to retain incumbent universe members",
     ),
+    tradfi_n: int | None = typer.Option(
+        None,
+        "--tradfi-n",
+        help="Multi-asset mode: top-N Binance TRADIFI_PERPETUAL equity/ETF/commodity contracts",
+    ),
+    crypto_n: int | None = typer.Option(
+        None,
+        "--crypto-n",
+        help="Multi-asset mode: top-N Binance crypto perpetual contracts (paired with --tradfi-n)",
+    ),
     preset: str | None = typer.Option(
         None,
         "--preset",
@@ -486,8 +517,16 @@ def run_shadow(
     const = load_constitution(constitution)
     venue_cfg = load_venue("BINANCE")
     dynamic_top_n: int | None = None
+    dyn_tradfi_n: int | None = None
+    dyn_crypto_n: int | None = None
     if symbols:
         sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    elif tradfi_n is not None or crypto_n is not None:
+        dyn_tradfi_n = tradfi_n or 0
+        dyn_crypto_n = crypto_n or 0
+        if dyn_tradfi_n + dyn_crypto_n < 4:
+            raise typer.BadParameter("tradfi_n + crypto_n must be >= 4")
+        sym_list = []
     elif preset is not None:
         if preset.lower() == "extended":
             sym_list = list(EXTENDED_BINANCE_UNIVERSE)
@@ -506,6 +545,8 @@ def run_shadow(
         factor_expression=expr,
         symbols=sym_list,
         top_n=dynamic_top_n,
+        tradfi_n=dyn_tradfi_n,
+        crypto_n=dyn_crypto_n,
         volume_window_days=vol_days,
         hysteresis_buffer=hysteresis,
         constitution=const,
@@ -519,7 +560,11 @@ def run_shadow(
         report = runner.step_once()
         console.print_json(report.model_dump_json(indent=2))
     else:
-        if dynamic_top_n is not None:
+        if dyn_tradfi_n is not None or dyn_crypto_n is not None:
+            console.print(
+                f"Starting Mainnet shadow runner '{name}' for multi-asset universe (tradfi={dyn_tradfi_n or 0}, crypto={dyn_crypto_n or 0}, med={vol_days}d, hysteresis=+{hysteresis}, poll={poll_sec}s)"
+            )
+        elif dynamic_top_n is not None:
             console.print(
                 f"Starting Mainnet shadow runner '{name}' for top-{dynamic_top_n} dynamic liquid universe (med={vol_days}d, hysteresis=+{hysteresis}, poll={poll_sec}s)"
             )

@@ -158,7 +158,20 @@ perp-quant run-shadow \
   --poll-sec 60
 ```
 
-By default, `run-shadow` uses a **deterministic dynamic Top-30 liquid universe** (`--top-n 30`, no hand-picked coins): active ASCII USDT perpetuals excluding stablecoin bases, aged at least the factor's warmup window, filtered by `min_24h_quote_volume_usd`, ranked by **14-day median daily quote volume (`--vol-days 14`)**, and stabilized with **rank hysteresis (`--hysteresis 5`, keeping incumbents ranked `<= N + 5`)**. Universe refreshes run on startup, rebalance boundaries, and multi-bar catch-up wakes. Held symbols that rotate out of Top-N are still fetched, marked to market, and cleanly closed on rebalance. Static `--preset` or explicit `--symbols` remain available as overrides.
+By default, `run-shadow` uses a **deterministic dynamic Top-30 liquid universe** (`--top-n 30`, no hand-picked coins): active ASCII USDT perpetuals excluding stablecoin bases, aged at least the factor's warmup window, filtered by `min_24h_quote_volume_usd`, ranked by **14-day median daily quote volume (`--vol-days 14`)**, and stabilized with **rank hysteresis (`--hysteresis 5`, keeping incumbents ranked `<= N + 5`)**. Universe refreshes run on startup, rebalance boundaries, and multi-bar catch-up wakes. Held symbols that rotate out of Top-N are still fetched, marked to market, and cleanly closed on rebalance.
+
+For **Multi-Asset Perpetuals** (mixing Binance `TRADIFI_PERPETUAL` equity/ETF/commodity contracts such as `SPCXUSDT`, `NVDAUSDT`, `TSLAUSDT`, `QQQUSDT`, `XAUUSDT` with crypto majors using sleeve-neutral allocation so sleeves never cross-cancel directionally):
+
+```bash
+perp-quant run-shadow \
+  --name risk_adj_mom_120 \
+  --expr "cs_rank(ts_ret(close, 120) / (ts_std(ret_1, 120) + 0.005))" \
+  --tradfi-n 20 --crypto-n 10 --vol-days 14 --hysteresis 5 \
+  --constitution config/prereg_multi_asset.yaml \
+  --shadow-dir ./shadow_runs/multi_asset_70_30 \
+  --expected-positions ./runtime_state/expected_positions.json \
+  --poll-sec 60
+```
 
 Live `CrossSectionalPerpStrategy` now also defaults to `lookback_bars=192`, gates evaluation on `required_warmup_bars(factor_expression)`, and warms up its rolling buffers from Binance public REST automatically inside `build_binance_trading_node(..., warmup=True)`.
 

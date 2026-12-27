@@ -59,6 +59,13 @@ EXCLUDED_STABLECOIN_BASES: frozenset[str] = frozenset(
     {"USDC", "FDUSD", "BUSD", "TUSD", "USDP", "DAI", "USDE", "EUR", "AEUR", "USTC"}
 )
 
+# Note: Binance Futures API spells TradFi perpetuals as "TRADIFI_PERPETUAL".
+PERPETUAL_CONTRACT_TYPES: dict[str, tuple[str, ...]] = {
+    "crypto": ("PERPETUAL",),
+    "tradfi": ("TRADIFI_PERPETUAL",),
+    "all": ("PERPETUAL", "TRADIFI_PERPETUAL"),
+}
+
 INTERVAL_MS: dict[str, int] = {
     "15m": 15 * 60 * 1000,
     "1h": 60 * 60 * 1000,
@@ -255,7 +262,10 @@ class BinanceFuturesIngestor:
             return self._client, False
         return httpx.Client(), True
 
-    def fetch_exchange_symbols(self, quote_asset: str = "USDT") -> list[str]:
+    def fetch_exchange_symbols(self, quote_asset: str = "USDT", asset_class: str = "crypto") -> list[str]:
+        if asset_class not in PERPETUAL_CONTRACT_TYPES:
+            raise ValueError(f"Unsupported asset_class: {asset_class}")
+        allowed = PERPETUAL_CONTRACT_TYPES[asset_class]
         client, owns = self._client_ctx()
         try:
             info = self._get_json(client, "/fapi/v1/exchangeInfo")
@@ -265,7 +275,7 @@ class BinanceFuturesIngestor:
         return [
             s["symbol"]
             for s in info.get("symbols", [])
-            if s.get("contractType") == "PERPETUAL"
+            if s.get("contractType") in allowed
             and s.get("quoteAsset") == quote_asset
             and s.get("status") == "TRADING"
         ]
@@ -281,10 +291,14 @@ class BinanceFuturesIngestor:
         incumbents: list[str] | None = None,
         hysteresis_buffer: int = 5,
         max_workers: int = 10,
+        asset_class: str = "crypto",
     ) -> list[str]:
         """Select top-N liquid active perpetual symbols by rolling median daily volume with rank hysteresis."""
         if top_n < 1:
             raise ValueError(f"top_n must be >= 1, got {top_n}")
+        if asset_class not in PERPETUAL_CONTRACT_TYPES:
+            raise ValueError(f"Unsupported asset_class: {asset_class}")
+        allowed_contracts = PERPETUAL_CONTRACT_TYPES[asset_class]
         client, owns = self._client_ctx()
         try:
             info = self._get_json(client, "/fapi/v1/exchangeInfo")
@@ -294,7 +308,7 @@ class BinanceFuturesIngestor:
             eligible: set[str] = set()
             for s in info.get("symbols", []):
                 if (
-                    s.get("contractType") != "PERPETUAL"
+                    s.get("contractType") not in allowed_contracts
                     or s.get("quoteAsset") != quote_asset
                     or s.get("status") != "TRADING"
                 ):
@@ -310,13 +324,19 @@ class BinanceFuturesIngestor:
                         continue
                 eligible.add(sym)
 
+            # Weekend sessions for TradFi perps have lower 24h volume than weekday medians.
+            pre_min_qv = (
+                min(min_24h_quote_volume_usd, 1_000_000.0)
+                if (volume_window_days > 1 and asset_class in ("tradfi", "all"))
+                else min_24h_quote_volume_usd
+            )
             ranked_24h: list[tuple[float, str]] = []
             for t in tickers:
                 sym = str(t.get("symbol", ""))
                 if sym not in eligible:
                     continue
                 qv = float(t.get("quoteVolume", 0.0) or 0.0)
-                if qv >= min_24h_quote_volume_usd:
+                if qv >= pre_min_qv:
                     ranked_24h.append((qv, sym))
 
             ranked_24h.sort(key=lambda item: (-item[0], item[1]))
@@ -385,6 +405,49 @@ class BinanceFuturesIngestor:
             incumbents=incumbents,
             hysteresis_buffer=hysteresis_buffer,
         )
+
+    def fetch_multi_asset_universe(
+        self,
+        tradfi_n: int = 20,
+        crypto_n: int = 10,
+        min_24h_quote_volume_usd: float = 2_000_000.0,
+        min_age_ms: int = 0,
+        volume_window_days: int = 14,
+        incumbent_tradfi: list[str] | None = None,
+        incumbent_crypto: list[str] | None = None,
+        hysteresis_buffer: int = 5,
+        max_workers: int = 10,
+    ) -> tuple[list[str], dict[str, str]]:
+        """Fetch top liquid TradFi (equity/ETF/commodity) and Crypto perpetual sleeves separately."""
+        tradfi_syms: list[str] = []
+        crypto_syms: list[str] = []
+        if tradfi_n > 0:
+            tradfi_syms = self.fetch_top_volume_symbols(
+                top_n=tradfi_n,
+                min_24h_quote_volume_usd=min_24h_quote_volume_usd,
+                min_age_ms=min_age_ms,
+                volume_window_days=volume_window_days,
+                incumbents=incumbent_tradfi,
+                hysteresis_buffer=hysteresis_buffer,
+                max_workers=max_workers,
+                asset_class="tradfi",
+            )
+        if crypto_n > 0:
+            crypto_syms = self.fetch_top_volume_symbols(
+                top_n=crypto_n,
+                min_24h_quote_volume_usd=min_24h_quote_volume_usd,
+                min_age_ms=min_age_ms,
+                volume_window_days=volume_window_days,
+                incumbents=incumbent_crypto,
+                hysteresis_buffer=hysteresis_buffer,
+                max_workers=max_workers,
+                asset_class="crypto",
+            )
+        asset_classes = {
+            **{s: "tradfi" for s in tradfi_syms},
+            **{s: "crypto" for s in crypto_syms},
+        }
+        return tradfi_syms + crypto_syms, asset_classes
 
     # ---------------- Paginated REST API methods ----------------
 

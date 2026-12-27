@@ -153,6 +153,72 @@ def _normalize_dollar_neutral_weights(
     return w
 
 
+def compute_sleeve_neutral_weights(
+    scores_row: np.ndarray,
+    valid_row: np.ndarray,
+    symbols: list[str],
+    asset_classes: dict[str, str] | None,
+    sleeve_weights: dict[str, float] | None,
+    quantile: float,
+    max_single_weight: float,
+    min_active_symbols: int,
+    asset_vols: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute dollar-neutral weights per asset-class sleeve so sleeves never cross-cancel directionally."""
+    if not sleeve_weights or not asset_classes:
+        return _normalize_dollar_neutral_weights(
+            scores_row,
+            valid_row,
+            quantile=quantile,
+            max_single_weight=max_single_weight,
+            min_active_symbols=min_active_symbols,
+            asset_vols=asset_vols,
+        )
+
+    N = len(scores_row)
+    w = np.zeros(N, dtype=np.float64)
+    active_share = 0.0
+    for sleeve, raw_share in sleeve_weights.items():
+        share = float(raw_share)
+        if share <= 0.0:
+            continue
+        sleeve_mask = valid_row & np.array(
+            [asset_classes.get(sym, "crypto") == sleeve for sym in symbols], dtype=bool
+        )
+        n_active = int(np.sum(sleeve_mask))
+        if n_active < 2:
+            continue
+        sleeve_cap = min(1.0, max_single_weight / max(share, 1e-6))
+        sw = _normalize_dollar_neutral_weights(
+            scores_row,
+            sleeve_mask,
+            quantile=quantile,
+            max_single_weight=sleeve_cap,
+            min_active_symbols=min(4, max(2, n_active)),
+            asset_vols=asset_vols,
+        )
+        if float(np.sum(np.abs(sw))) > 1e-9:
+            w += sw * share
+            active_share += share
+
+    if active_share <= 1e-9:
+        return np.zeros(N, dtype=np.float64)
+
+    w = w / active_share
+    w = np.clip(w, -max_single_weight, max_single_weight)
+    pos_sum = float(np.sum(np.maximum(w, 0.0)))
+    neg_sum = float(np.sum(np.maximum(-w, 0.0)))
+    if pos_sum > 1e-12 and neg_sum > 1e-12:
+        leg = min(pos_sum, neg_sum)
+        w = np.where(w > 0, w * (leg / pos_sum), w * (leg / neg_sum))
+        gross = float(np.sum(np.abs(w)))
+        if gross > 1e-12:
+            w = w / gross
+    else:
+        w[:] = 0.0
+    return w
+
+
 def run_cross_sectional_backtest(
     factor_scores: np.ndarray,
     panel: PerpPanel,
@@ -161,6 +227,7 @@ def run_cross_sectional_backtest(
     cost_multiplier: float = 1.0,
     pit_mask: np.ndarray | None = None,
     min_active_symbols: int | None = None,
+    asset_classes: dict[str, str] | None = None,
 ) -> PerpBacktestResult:
     """Run a strictly causal cross-sectional perp futures backtest."""
     T, N = panel.shape
@@ -205,9 +272,12 @@ def run_cross_sectional_backtest(
     last_target = np.zeros(N, dtype=np.float64)
     for t in range(T):
         if t % rebal == 0:
-            last_target = _normalize_dollar_neutral_weights(
+            last_target = compute_sleeve_neutral_weights(
                 factor_scores[t],
                 active_mask[t],
+                symbols=panel.symbols,
+                asset_classes=asset_classes,
+                sleeve_weights=constitution.portfolio.sleeve_weights,
                 quantile=constitution.portfolio.long_short_quantile,
                 max_single_weight=constitution.portfolio.max_single_weight,
                 min_active_symbols=min_syms,

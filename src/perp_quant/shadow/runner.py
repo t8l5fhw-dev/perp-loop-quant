@@ -23,6 +23,7 @@ from perp_quant.backtest.engine import (
     _normalize_dollar_neutral_weights,
     build_pit_tradable_mask,
     compute_causal_asset_vols,
+    compute_sleeve_neutral_weights,
 )
 from perp_quant.config import ConstitutionConfig, VenueConfig
 from perp_quant.data.ingestors.binance import BINANCE_FAPI_BASE, INTERVAL_MS, BinanceFuturesIngestor
@@ -73,6 +74,7 @@ class ShadowState(BaseModel):
     strategy_name: str
     factor_expression: str
     symbols: list[str]
+    asset_classes: dict[str, str] = Field(default_factory=dict)
     universe_mode: str = "static"
     initial_capital: float
     equity: float
@@ -125,16 +127,23 @@ class MainnetShadowRunner:
         expected_positions_path: Path | str | None = None,
         lookback_bars: int = 192,
         top_n: int | None = None,
+        tradfi_n: int | None = None,
+        crypto_n: int | None = None,
+        asset_classes: dict[str, str] | None = None,
         volume_window_days: int = 14,
         hysteresis_buffer: int = 5,
         ingestor: BinanceFuturesIngestor | None = None,
         book_client: BinancePublicBookClient | None = None,
     ):
-        if not symbols and (top_n is None or top_n < 4):
-            raise ValueError("Provide either non-empty symbols or top_n >= 4")
+        multi_total = (tradfi_n or 0) + (crypto_n or 0)
+        if not symbols and (top_n is None or top_n < 4) and multi_total < 4:
+            raise ValueError("Provide either non-empty symbols, top_n >= 4, or tradfi_n + crypto_n >= 4")
         self.strategy_name = strategy_name
         self.factor_expression = factor_expression
         self.top_n = top_n
+        self.tradfi_n = tradfi_n
+        self.crypto_n = crypto_n
+        self._initial_asset_classes = dict(asset_classes or {})
         self.volume_window_days = volume_window_days
         self.hysteresis_buffer = hysteresis_buffer
         self.symbols = [s.upper() for s in (symbols or [])]
@@ -163,11 +172,18 @@ class MainnetShadowRunner:
     def _load_or_init_state(self) -> ShadowState:
         if self.state_path.exists():
             return ShadowState.model_validate_json(self.state_path.read_text(encoding="utf-8"))
+        if self.tradfi_n is not None or self.crypto_n is not None:
+            mode = f"tradfi_{self.tradfi_n or 0}_crypto_{self.crypto_n or 0}"
+        elif self.top_n is not None:
+            mode = f"top_{self.top_n}"
+        else:
+            mode = "static"
         return ShadowState(
             strategy_name=self.strategy_name,
             factor_expression=self.factor_expression,
             symbols=self.symbols,
-            universe_mode=f"top_{self.top_n}" if self.top_n is not None else "static",
+            asset_classes=dict(self._initial_asset_classes),
+            universe_mode=mode,
             initial_capital=self.initial_capital,
             equity=self.initial_capital,
             high_water_mark=self.initial_capital,
@@ -191,6 +207,11 @@ class MainnetShadowRunner:
             "venue": "BINANCE",
             "mode": "mainnet_shadow",
             "universe_mode": state.universe_mode,
+            "sleeve_weights": dict(self.constitution.portfolio.sleeve_weights),
+            "asset_classes": {
+                sym: state.asset_classes.get(sym, "crypto")
+                for sym in state.positions
+            },
             "strategy_name": state.strategy_name,
             "factor_expression": state.factor_expression,
             "leverage": state.last_leverage,
@@ -252,7 +273,40 @@ class MainnetShadowRunner:
                     drift_reason="Waiting for next closed bar",
                 )
         if panel_override is None:
-            if self.top_n is not None:
+            if self.tradfi_n is not None or self.crypto_n is not None:
+                step_ms = INTERVAL_MS[self.constitution.bar_interval]
+                rebal_every = self.constitution.portfolio.rebalance_every_bars
+                now_ms = int(datetime.now(UTC).timestamp() * 1000)
+                multi_bar_gap = (
+                    state.last_bar_ts_ms is not None
+                    and (now_ms - state.last_bar_ts_ms) >= 2 * step_ms
+                )
+                needs_refresh = (
+                    not state.symbols
+                    or (state.bar_count % rebal_every == 0)
+                    or multi_bar_gap
+                )
+                if needs_refresh:
+                    inc_tradfi = [s for s in state.symbols if state.asset_classes.get(s) == "tradfi"]
+                    inc_crypto = [s for s in state.symbols if state.asset_classes.get(s) == "crypto"]
+                    active_universe, cls_map = self.ingestor.fetch_multi_asset_universe(
+                        tradfi_n=self.tradfi_n or 0,
+                        crypto_n=self.crypto_n or 0,
+                        min_24h_quote_volume_usd=self.constitution.universe.min_24h_quote_volume_usd,
+                        min_age_ms=self.min_warmup_bars * step_ms,
+                        volume_window_days=self.volume_window_days,
+                        incumbent_tradfi=inc_tradfi or None,
+                        incumbent_crypto=inc_crypto or None,
+                        hysteresis_buffer=self.hysteresis_buffer,
+                    )
+                    self.symbols = active_universe
+                    state.symbols = active_universe
+                    state.asset_classes.update(cls_map)
+                else:
+                    active_universe = list(state.symbols)
+                    self.symbols = active_universe
+                state.universe_mode = f"tradfi_{self.tradfi_n or 0}_crypto_{self.crypto_n or 0}"
+            elif self.top_n is not None:
                 step_ms = INTERVAL_MS[self.constitution.bar_interval]
                 rebal_every = self.constitution.portfolio.rebalance_every_bars
                 now_ms = int(datetime.now(UTC).timestamp() * 1000)
@@ -436,9 +490,12 @@ class MainnetShadowRunner:
                 if self.constitution.portfolio.weighting_scheme == "inverse_vol"
                 else None
             )
-            unit_w = _normalize_dollar_neutral_weights(
+            unit_w = compute_sleeve_neutral_weights(
                 scores[-1],
                 pit_mask[-1],
+                symbols=panel.symbols,
+                asset_classes=state.asset_classes,
+                sleeve_weights=self.constitution.portfolio.sleeve_weights,
                 quantile=self.constitution.portfolio.long_short_quantile,
                 max_single_weight=self.constitution.portfolio.max_single_weight,
                 min_active_symbols=min_syms,

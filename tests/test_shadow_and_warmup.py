@@ -511,5 +511,89 @@ def test_fetch_top_volume_symbols_14d_median_and_hysteresis() -> None:
         assert with_inc == ["BTCUSDT", "ETHUSDT", "ADAUSDT"]
 
 
+def test_fetch_multi_asset_universe_splits_tradfi_and_crypto() -> None:
+    server_ms = 1_800_000_000_000
+    old_onboard = server_ms - 60 * 86_400_000
+    exchange_info = {
+        "serverTime": server_ms,
+        "symbols": [
+            {"symbol": "SPCXUSDT", "contractType": "TRADIFI_PERPETUAL", "quoteAsset": "USDT", "baseAsset": "SPCX", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "NVDAUSDT", "contractType": "TRADIFI_PERPETUAL", "quoteAsset": "USDT", "baseAsset": "NVDA", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "XAUUSDT", "contractType": "TRADIFI_PERPETUAL", "quoteAsset": "USDT", "baseAsset": "XAU", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "BTCUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "BTC", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "ETHUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "ETH", "status": "TRADING", "onboardDate": old_onboard},
+            {"symbol": "SOLUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT", "baseAsset": "SOL", "status": "TRADING", "onboardDate": old_onboard},
+        ],
+    }
+    tickers = [
+        {"symbol": "SPCXUSDT", "quoteVolume": "25000000"},
+        {"symbol": "NVDAUSDT", "quoteVolume": "80000000"},
+        {"symbol": "XAUUSDT", "quoteVolume": "50000000"},
+        {"symbol": "BTCUSDT", "quoteVolume": "900000000"},
+        {"symbol": "ETHUSDT", "quoteVolume": "600000000"},
+        {"symbol": "SOLUSDT", "quoteVolume": "100000000"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v1/exchangeInfo":
+            return httpx.Response(200, json=exchange_info)
+        if request.url.path == "/fapi/v1/ticker/24hr":
+            return httpx.Response(200, json=tickers)
+        raise AssertionError(f"Unexpected path: {request.url.path}")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        ing = BinanceFuturesIngestor(client=client)
+        syms, cls_map = ing.fetch_multi_asset_universe(
+            tradfi_n=2,
+            crypto_n=2,
+            min_24h_quote_volume_usd=2_000_000.0,
+            volume_window_days=1,
+        )
+
+    assert syms == ["NVDAUSDT", "XAUUSDT", "BTCUSDT", "ETHUSDT"]
+    assert cls_map == {
+        "NVDAUSDT": "tradfi",
+        "XAUUSDT": "tradfi",
+        "BTCUSDT": "crypto",
+        "ETHUSDT": "crypto",
+    }
+
+
+def test_sleeve_neutral_weights_enforces_70_30_tradfi_crypto_split() -> None:
+    from perp_quant.backtest.engine import compute_sleeve_neutral_weights
+
+    symbols = [
+        "SPCXUSDT", "NVDAUSDT", "TSLAUSDT", "QQQUSDT", "XAUUSDT", "XAGUSDT",
+        "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT",
+    ]
+    asset_classes = {
+        **{s: "tradfi" for s in symbols[:6]},
+        **{s: "crypto" for s in symbols[6:]},
+    }
+    # Artificially make ALL crypto scores higher than ALL tradfi scores.
+    # Sleeve-neutral allocation must still enforce exact 70% TradFi / 30% Crypto dollar-neutral legs.
+    scores = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 100.0, 101.0, 102.0, 103.0], dtype=np.float64)
+    valid = np.ones(len(symbols), dtype=bool)
+    w = compute_sleeve_neutral_weights(
+        scores_row=scores,
+        valid_row=valid,
+        symbols=symbols,
+        asset_classes=asset_classes,
+        sleeve_weights={"tradfi": 0.70, "crypto": 0.30},
+        quantile=0.33,
+        max_single_weight=0.25,
+        min_active_symbols=4,
+    )
+
+    tradfi_w = w[:6]
+    crypto_w = w[6:]
+    assert abs(float(np.sum(np.abs(tradfi_w))) - 0.70) < 1e-9
+    assert abs(float(np.sum(np.abs(crypto_w))) - 0.30) < 1e-9
+    assert abs(float(np.sum(tradfi_w))) < 1e-9
+    assert abs(float(np.sum(crypto_w))) < 1e-9
+    assert abs(float(np.sum(np.abs(w))) - 1.0) < 1e-9
+
+
+
 
 
