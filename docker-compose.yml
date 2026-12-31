@@ -66,19 +66,25 @@ services:
     command:
       - run-shadow
       - --name
-      - risk_adj_mom_120
+      - multi_asset_500u
       - --expr
       - "cs_rank(ts_ret(close, 120) / (ts_std(ret_1, 120) + 0.005))"
       - --tradfi-n
-      - "20"
+      - "16"
       - --crypto-n
-      - "10"
+      - "6"
+      - --vol-days
+      - "14"
       - --hysteresis
       - "5"
+      - --initial-capital
+      - "500"
+      - --min-order-usd
+      - "5"
       - --constitution
-      - config/prereg_multi_asset.yaml
+      - config/prereg_multi_asset_500u.yaml
       - --shadow-dir
-      - /app/shadow_runs/multi_asset_clean_70_30
+      - /app/shadow_runs/multi_asset_500u
       - --expected-positions
       - /app/runtime_state/expected_positions.json
       - --poll-sec

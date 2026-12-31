@@ -29,8 +29,12 @@ class PortfolioConfig(BaseModel):
     vol_lookback_bars: int = Field(ge=6, default=42)
     weighting_scheme: Literal["equal", "inverse_vol"] = "equal"
     asset_vol_lookback_bars: int = Field(ge=6, default=42)
+    portfolio_mode: Literal["cross_sectional", "time_series"] = "cross_sectional"
+    sleeve_modes: dict[str, Literal["cross_sectional", "time_series"]] = Field(default_factory=dict)
     sleeve_weights: dict[str, float] = Field(default_factory=dict)
     sleeve_factors: dict[str, str] = Field(default_factory=dict)
+    max_abs_funding_rate: float | None = Field(default=None, gt=0.0, le=0.5)
+    funding_guard_lookback_bars: int = Field(default=6, ge=1, le=42)
 
 
 class DSLConfig(BaseModel):

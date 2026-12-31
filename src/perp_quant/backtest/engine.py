@@ -54,11 +54,21 @@ def build_pit_tradable_mask(
         rolling_24h[t] = (csum[t + 1] - csum[start]) * (bars_per_day / span)
 
     valid_price = np.isfinite(panel.close) & (panel.close > 0)
-    return (
+    mask = (
         panel.is_listed
         & valid_price
         & (rolling_24h >= constitution.universe.min_24h_quote_volume_usd)
     )
+    if constitution.portfolio.max_abs_funding_rate is not None:
+        thresh = float(constitution.portfolio.max_abs_funding_rate)
+        lb = int(constitution.portfolio.funding_guard_lookback_bars)
+        abs_fr = np.where(np.isfinite(panel.funding_rate), np.abs(panel.funding_rate), 0.0)
+        trailing_max_fr = np.zeros((T, N), dtype=np.float64)
+        for t in range(T):
+            start = max(0, t - lb + 1)
+            trailing_max_fr[t] = np.max(abs_fr[start : t + 1], axis=0)
+        mask = mask & (trailing_max_fr <= thresh)
+    return mask
 
 
 def compute_causal_asset_vols(ret_1: np.ndarray, lookback: int = 42) -> np.ndarray:
@@ -154,6 +164,48 @@ def _normalize_dollar_neutral_weights(
     return w
 
 
+def compute_time_series_weights(
+    scores_row: np.ndarray,
+    valid_row: np.ndarray,
+    max_single_weight: float,
+    min_active_symbols: int,
+    asset_vols: np.ndarray | None = None,
+) -> np.ndarray:
+    """Convert directional time-series signals into risk-scaled weights with sum(|w|) <= 1."""
+    N = len(scores_row)
+    w = np.zeros(N, dtype=np.float64)
+    mask = valid_row & np.isfinite(scores_row)
+    idx = np.flatnonzero(mask)
+    if len(idx) < max(2, min_active_symbols):
+        return w
+
+    signals = np.clip(scores_row[idx], -1.0, 1.0)
+    if asset_vols is not None:
+        active_vols = asset_vols[idx]
+        finite_active = active_vols[np.isfinite(active_vols) & (active_vols > 0)]
+        med_v = float(np.median(finite_active)) if finite_active.size > 0 else 0.02
+        vol_floor = max(1e-4, 0.5 * med_v)
+        v = np.where(
+            np.isfinite(asset_vols[idx]) & (asset_vols[idx] > 0),
+            asset_vols[idx],
+            med_v,
+        )
+        raw = signals / np.maximum(v, vol_floor)
+    else:
+        raw = signals
+
+    gross = float(np.sum(np.abs(raw)))
+    if gross <= 1e-12:
+        return w
+
+    w[idx] = raw / gross
+    w = np.clip(w, -max_single_weight, max_single_weight)
+    gross_after = float(np.sum(np.abs(w)))
+    if gross_after > 1.0:
+        w = w / gross_after
+    return w
+
+
 def compute_sleeve_neutral_weights(
     scores_row: np.ndarray,
     valid_row: np.ndarray,
@@ -164,9 +216,19 @@ def compute_sleeve_neutral_weights(
     max_single_weight: float,
     min_active_symbols: int,
     asset_vols: np.ndarray | None = None,
+    portfolio_mode: str = "cross_sectional",
+    sleeve_modes: dict[str, str] | None = None,
 ) -> np.ndarray:
-    """Compute dollar-neutral weights per asset-class sleeve so sleeves never cross-cancel directionally."""
+    """Compute per-sleeve weights (dollar-neutral CS or directional time-series CTA)."""
     if not sleeve_weights or not asset_classes:
+        if portfolio_mode == "time_series":
+            return compute_time_series_weights(
+                scores_row,
+                valid_row,
+                max_single_weight=max_single_weight,
+                min_active_symbols=min_active_symbols,
+                asset_vols=asset_vols,
+            )
         return _normalize_dollar_neutral_weights(
             scores_row,
             valid_row,
@@ -179,6 +241,7 @@ def compute_sleeve_neutral_weights(
     N = len(scores_row)
     w = np.zeros(N, dtype=np.float64)
     active_share = 0.0
+    active_sleeves: list[str] = []
     for sleeve, raw_share in sleeve_weights.items():
         share = float(raw_share)
         if share <= 0.0:
@@ -190,33 +253,52 @@ def compute_sleeve_neutral_weights(
         if n_active < 2:
             continue
         sleeve_cap = min(1.0, max_single_weight / max(share, 1e-6))
-        sw = _normalize_dollar_neutral_weights(
-            scores_row,
-            sleeve_mask,
-            quantile=quantile,
-            max_single_weight=sleeve_cap,
-            min_active_symbols=min(4, max(2, n_active)),
-            asset_vols=asset_vols,
-        )
+        mode = (sleeve_modes or {}).get(sleeve, portfolio_mode)
+        if mode == "time_series":
+            sw = compute_time_series_weights(
+                scores_row,
+                sleeve_mask,
+                max_single_weight=sleeve_cap,
+                min_active_symbols=min(4, max(2, n_active)),
+                asset_vols=asset_vols,
+            )
+        else:
+            sw = _normalize_dollar_neutral_weights(
+                scores_row,
+                sleeve_mask,
+                quantile=quantile,
+                max_single_weight=sleeve_cap,
+                min_active_symbols=min(4, max(2, n_active)),
+                asset_vols=asset_vols,
+            )
         if float(np.sum(np.abs(sw))) > 1e-9:
             w += sw * share
             active_share += share
+            active_sleeves.append(sleeve)
 
     if active_share <= 1e-9:
         return np.zeros(N, dtype=np.float64)
 
     w = w / active_share
     w = np.clip(w, -max_single_weight, max_single_weight)
-    pos_sum = float(np.sum(np.maximum(w, 0.0)))
-    neg_sum = float(np.sum(np.maximum(-w, 0.0)))
-    if pos_sum > 1e-12 and neg_sum > 1e-12:
-        leg = min(pos_sum, neg_sum)
-        w = np.where(w > 0, w * (leg / pos_sum), w * (leg / neg_sum))
-        gross = float(np.sum(np.abs(w)))
-        if gross > 1e-12:
-            w = w / gross
+    all_cross_sectional = all(
+        (sleeve_modes or {}).get(s, portfolio_mode) == "cross_sectional" for s in active_sleeves
+    )
+    if all_cross_sectional:
+        pos_sum = float(np.sum(np.maximum(w, 0.0)))
+        neg_sum = float(np.sum(np.maximum(-w, 0.0)))
+        if pos_sum > 1e-12 and neg_sum > 1e-12:
+            leg = min(pos_sum, neg_sum)
+            w = np.where(w > 0, w * (leg / pos_sum), w * (leg / neg_sum))
+            gross = float(np.sum(np.abs(w)))
+            if gross > 1e-12:
+                w = w / gross
+        else:
+            w[:] = 0.0
     else:
-        w[:] = 0.0
+        gross = float(np.sum(np.abs(w)))
+        if gross > 1.0:
+            w = w / gross
     return w
 
 
@@ -324,8 +406,15 @@ def run_cross_sectional_backtest(
                 max_single_weight=constitution.portfolio.max_single_weight,
                 min_active_symbols=min_syms,
                 asset_vols=(asset_vols_mat[t] if asset_vols_mat is not None else None),
+                portfolio_mode=constitution.portfolio.portfolio_mode,
+                sleeve_modes=constitution.portfolio.sleeve_modes,
             )
         unit_targets[t] = last_target
+
+    enforce_neutral = (
+        constitution.portfolio.portfolio_mode == "cross_sectional"
+        and not any(m == "time_series" for m in constitution.portfolio.sleeve_modes.values())
+    )
 
     # Step 2: Simulate strictly causal execution: weights chosen at t-1 apply to bar t
     gross_returns = np.zeros(T, dtype=np.float64)
@@ -371,14 +460,19 @@ def run_cross_sectional_backtest(
                 lev = 1.0 if np.sum(np.abs(base_w)) > 0 else 0.0
 
             w_t = np.clip(base_w * lev, -max_w, max_w)
-            # Re-enforce dollar neutrality after single-name cap
-            pos_sum = float(np.sum(np.maximum(w_t, 0.0)))
-            neg_sum = float(np.sum(np.maximum(-w_t, 0.0)))
-            if pos_sum > 1e-12 and neg_sum > 1e-12:
-                leg = min(pos_sum, neg_sum)
-                w_t = np.where(w_t > 0, w_t * (leg / pos_sum), w_t * (leg / neg_sum))
+            if enforce_neutral:
+                # Re-enforce dollar neutrality after single-name cap
+                pos_sum = float(np.sum(np.maximum(w_t, 0.0)))
+                neg_sum = float(np.sum(np.maximum(-w_t, 0.0)))
+                if pos_sum > 1e-12 and neg_sum > 1e-12:
+                    leg = min(pos_sum, neg_sum)
+                    w_t = np.where(w_t > 0, w_t * (leg / pos_sum), w_t * (leg / neg_sum))
+                else:
+                    w_t = np.zeros(N, dtype=np.float64)
             else:
-                w_t = np.zeros(N, dtype=np.float64)
+                gross_after = float(np.sum(np.abs(w_t)))
+                if gross_after > max_lev and gross_after > 1e-12:
+                    w_t = w_t * (max_lev / gross_after)
         else:
             # Hold previous weights between rebalances (closing any symbol that dropped out of PIT mask)
             w_t = np.where(active_mask[t - 1], prev_w, 0.0)

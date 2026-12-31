@@ -30,6 +30,18 @@ from perp_quant.loop.proposer import FactorProposal, MockSemanticAuditor
 from perp_quant.loop.runner import CampaignSummary, CandidateRecord
 
 
+def _load_stage_asset_classes(
+    stage_store: StageStore,
+    constitution: ConstitutionConfig,
+) -> dict[str, str] | None:
+    if not constitution.portfolio.sleeve_weights:
+        return None
+    ac_path = stage_store.root_dir / "asset_classes.json"
+    if not ac_path.exists():
+        return None
+    return json.loads(ac_path.read_text(encoding="utf-8"))
+
+
 class DiscoveryDiagnostics(BaseModel):
     campaign_id: str
     contract_hash: str
@@ -313,8 +325,15 @@ class AgentCampaignSession:
             max_ast_depth=self.constitution.dsl.max_ast_depth,
             max_ast_nodes=self.constitution.dsl.max_ast_nodes,
         )
+        asset_classes = _load_stage_asset_classes(self.stage_store, self.constitution)
         base_res = run_cross_sectional_backtest(
-            scores, disc_panel, self.venue_cfg, self.constitution, cost_multiplier=1.0, pit_mask=disc_pit
+            scores,
+            disc_panel,
+            self.venue_cfg,
+            self.constitution,
+            cost_multiplier=1.0,
+            pit_mask=disc_pit,
+            asset_classes=asset_classes,
         )
         elev_res = run_cross_sectional_backtest(
             scores,
@@ -323,6 +342,7 @@ class AgentCampaignSession:
             self.constitution,
             cost_multiplier=self.constitution.gates.elevated_cost_multiplier,
             pit_mask=disc_pit,
+            asset_classes=asset_classes,
         )
 
         returns_map = self._load_returns_map()
@@ -462,6 +482,7 @@ class AgentCampaignSession:
         if shortlist:
             val_panel = self.stage_store.load_stage("validation")
             val_pit = build_pit_tradable_mask(val_panel, self.constitution)
+            asset_classes = _load_stage_asset_classes(self.stage_store, self.constitution)
             bonf_alpha = self.constitution.gates.bootstrap_ci_alpha / len(shortlist)
             for idx, cand in enumerate(shortlist):
                 scores = compile_and_eval(
@@ -472,7 +493,13 @@ class AgentCampaignSession:
                     max_ast_nodes=self.constitution.dsl.max_ast_nodes,
                 )
                 v_base = run_cross_sectional_backtest(
-                    scores, val_panel, self.venue_cfg, self.constitution, cost_multiplier=1.0, pit_mask=val_pit
+                    scores,
+                    val_panel,
+                    self.venue_cfg,
+                    self.constitution,
+                    cost_multiplier=1.0,
+                    pit_mask=val_pit,
+                    asset_classes=asset_classes,
                 )
                 v_elev = run_cross_sectional_backtest(
                     scores,
@@ -481,6 +508,7 @@ class AgentCampaignSession:
                     self.constitution,
                     cost_multiplier=self.constitution.gates.elevated_cost_multiplier,
                     pit_mask=val_pit,
+                    asset_classes=asset_classes,
                 )
                 v_verdict = evaluate_gates(
                     base_result=v_base,

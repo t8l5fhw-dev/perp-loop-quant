@@ -451,6 +451,11 @@ def run_one_use_holdout(
     )
     holdout_pit = build_pit_tradable_mask(holdout_panel, constitution)
     manifest = stage_store.load_manifest()
+    asset_classes: dict[str, str] | None = None
+    if constitution.portfolio.sleeve_weights:
+        ac_path = stage_store.root_dir / "asset_classes.json"
+        if ac_path.exists():
+            asset_classes = json.loads(ac_path.read_text(encoding="utf-8"))
 
     from perp_quant.dsl.validator import compile_and_eval
 
@@ -466,7 +471,13 @@ def run_one_use_holdout(
             max_ast_nodes=constitution.dsl.max_ast_nodes,
         )
         h_base = run_cross_sectional_backtest(
-            scores, holdout_panel, venue_cfg, constitution, cost_multiplier=1.0, pit_mask=holdout_pit
+            scores,
+            holdout_panel,
+            venue_cfg,
+            constitution,
+            cost_multiplier=1.0,
+            pit_mask=holdout_pit,
+            asset_classes=asset_classes,
         )
         h_elev = run_cross_sectional_backtest(
             scores,
@@ -475,6 +486,7 @@ def run_one_use_holdout(
             constitution,
             cost_multiplier=constitution.gates.elevated_cost_multiplier,
             pit_mask=holdout_pit,
+            asset_classes=asset_classes,
         )
         h_verdict = evaluate_gates(
             base_result=h_base,

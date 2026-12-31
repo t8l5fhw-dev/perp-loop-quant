@@ -24,6 +24,8 @@ portfolio:
   sleeve_factors:
     tradfi: "cs_rank(ts_ret(close, 120) / (ts_std(ret_1, 120) + 0.005))"
     crypto: "cs_rank(ts_ret(close, 120) / (ts_std(ret_1, 120) + 0.005))"
+  max_abs_funding_rate: 0.0025
+  funding_guard_lookback_bars: 6
 
 dsl:
   max_ast_depth: 5

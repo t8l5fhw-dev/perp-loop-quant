@@ -70,6 +70,34 @@ class BinancePublicBookClient:
                 out[sym] = (bid, ask)
         return out
 
+    def fetch_premium_index(
+        self, symbols: list[str] | None = None
+    ) -> dict[str, tuple[float, float, float]]:
+        """Return {symbol: (last_funding_rate, mark_price, index_price)} from /fapi/v1/premiumIndex."""
+        if self._client is not None:
+            resp = self._client.get(f"{self.base_url}/fapi/v1/premiumIndex", timeout=self.timeout)
+            resp.raise_for_status()
+            rows = resp.json()
+        else:
+            with httpx.Client(timeout=self.timeout) as client:
+                resp = client.get(f"{self.base_url}/fapi/v1/premiumIndex")
+                resp.raise_for_status()
+                rows = resp.json()
+
+        wanted = set(symbols) if symbols is not None else None
+        if isinstance(rows, dict):
+            rows = [rows]
+        out: dict[str, tuple[float, float, float]] = {}
+        for row in rows:
+            sym = row.get("symbol", "")
+            if wanted is not None and sym not in wanted:
+                continue
+            fr = float(row.get("lastFundingRate", 0.0) or 0.0)
+            mark_px = float(row.get("markPrice", 0.0) or 0.0)
+            index_px = float(row.get("indexPrice", 0.0) or 0.0)
+            out[sym] = (fr, mark_px, index_px)
+        return out
+
 
 class ShadowState(BaseModel):
     strategy_name: str
@@ -135,6 +163,7 @@ class MainnetShadowRunner:
         sleeve_factors: dict[str, str] | None = None,
         volume_window_days: int = 14,
         hysteresis_buffer: int = 5,
+        min_order_notional_usd: float = 5.0,
         ingestor: BinanceFuturesIngestor | None = None,
         book_client: BinancePublicBookClient | None = None,
     ):
@@ -152,6 +181,7 @@ class MainnetShadowRunner:
             self.sleeve_factors.update(sleeve_factors)
         self.volume_window_days = volume_window_days
         self.hysteresis_buffer = hysteresis_buffer
+        self.min_order_notional_usd = float(min_order_notional_usd)
         self.symbols = [s.upper() for s in (symbols or [])]
         self.constitution = constitution
         self.venue_cfg = venue_cfg
@@ -400,9 +430,21 @@ class MainnetShadowRunner:
         book = self.book_client.fetch_book_tickers(fetch_symbols)
         half_spreads_bps, avg_spread_bps = self._compute_spread_bps(book)
 
+        premium_index: dict[str, tuple[float, float, float]] = {}
+        if self.constitution.portfolio.max_abs_funding_rate is not None and hasattr(
+            self.book_client, "fetch_premium_index"
+        ):
+            try:
+                premium_index = self.book_client.fetch_premium_index(fetch_symbols)
+            except Exception:
+                premium_index = {}
+
         last_report: ShadowTickReport | None = None
+        last_idx = target_indices[-1]
         for idx in target_indices:
             sub_panel = panel if idx == panel.n_bars - 1 else panel.slice_bars(0, idx + 1)
+            # Only apply live premium_index snapshot to the latest closed bar, never historical replay bars.
+            live_pi = premium_index if idx == last_idx else None
             last_report = self._process_bar(
                 state=state,
                 panel=sub_panel,
@@ -410,6 +452,7 @@ class MainnetShadowRunner:
                 fetch_symbols=fetch_symbols,
                 half_spreads_bps=half_spreads_bps,
                 avg_spread_bps=avg_spread_bps,
+                premium_index=live_pi,
             )
         assert last_report is not None
         return last_report.model_copy(update={"replayed_bars": len(target_indices)})
@@ -422,6 +465,7 @@ class MainnetShadowRunner:
         fetch_symbols: list[str],
         half_spreads_bps: dict[str, float],
         avg_spread_bps: float,
+        premium_index: dict[str, tuple[float, float, float]] | None = None,
     ) -> ShadowTickReport:
         latest_ts = int(panel.timestamps[-1])
         bar_iso = datetime.fromtimestamp(latest_ts / 1000.0, tz=UTC).isoformat()
@@ -472,18 +516,38 @@ class MainnetShadowRunner:
         state.equity = max(0.0, state.equity + mtm_pnl + funding_pnl_usd)
         state.total_funding_pnl += funding_pnl_usd
 
+        # Live extreme funding rate & basis guard (e.g. ex-dividend / market-closure spikes)
+        funding_blocked_syms: set[str] = set()
+        max_fr = self.constitution.portfolio.max_abs_funding_rate
+        if max_fr is not None and premium_index:
+            basis_thresh = max(0.015, 3.0 * max_fr)
+            for sym, (live_fr, mark_px, index_px) in premium_index.items():
+                bad_funding = np.isfinite(live_fr) and abs(live_fr) > max_fr
+                bad_basis = (
+                    np.isfinite(mark_px)
+                    and np.isfinite(index_px)
+                    and index_px > 0.0
+                    and abs(mark_px / index_px - 1.0) > basis_thresh
+                )
+                if bad_funding or bad_basis:
+                    funding_blocked_syms.add(sym)
+
         # Rebalance check
         exec_cost_usd = 0.0
         turnover_frac = 0.0
         rebalanced = False
         rebal_every = self.constitution.portfolio.rebalance_every_bars
         can_eval = panel.n_bars >= self.min_warmup_bars
+        enforce_neutral = (
+            self.constitution.portfolio.portfolio_mode == "cross_sectional"
+            and not any(m == "time_series" for m in self.constitution.portfolio.sleeve_modes.values())
+        )
 
         if can_eval and (state.bar_count % rebal_every == 0):
             pit_mask = build_pit_tradable_mask(panel, self.constitution)
             active_set = set(active_universe)
             for j, sym in enumerate(panel.symbols):
-                if sym not in active_set:
+                if sym not in active_set or sym in funding_blocked_syms:
                     pit_mask[-1, j] = False
             state.sleeve_factors = dict(self.sleeve_factors)
             scores = eval_multi_sleeve_scores(
@@ -513,6 +577,8 @@ class MainnetShadowRunner:
                 max_single_weight=self.constitution.portfolio.max_single_weight,
                 min_active_symbols=min_syms,
                 asset_vols=asset_vols,
+                portfolio_mode=self.constitution.portfolio.portfolio_mode,
+                sleeve_modes=self.constitution.portfolio.sleeve_modes,
             )
 
             if float(np.sum(np.abs(unit_w))) > 1e-9:
@@ -537,11 +603,17 @@ class MainnetShadowRunner:
 
                 max_w = self.constitution.portfolio.max_single_weight
                 target_w = np.clip(unit_w * lev, -max_w, max_w)
-                pos_sum = float(np.sum(np.maximum(target_w, 0.0)))
-                neg_sum = float(np.sum(np.maximum(-target_w, 0.0)))
-                if pos_sum > 1e-12 and neg_sum > 1e-12:
-                    leg = min(pos_sum, neg_sum)
-                    target_w = np.where(target_w > 0, target_w * (leg / pos_sum), target_w * (leg / neg_sum))
+                if enforce_neutral:
+                    pos_sum = float(np.sum(np.maximum(target_w, 0.0)))
+                    neg_sum = float(np.sum(np.maximum(-target_w, 0.0)))
+                    if pos_sum > 1e-12 and neg_sum > 1e-12:
+                        leg = min(pos_sum, neg_sum)
+                        target_w = np.where(target_w > 0, target_w * (leg / pos_sum), target_w * (leg / neg_sum))
+                else:
+                    max_lev = self.constitution.portfolio.max_gross_leverage
+                    gross_after = float(np.sum(np.abs(target_w)))
+                    if gross_after > max_lev and gross_after > 1e-12:
+                        target_w = target_w * (max_lev / gross_after)
 
                 new_positions: dict[str, float] = {}
                 traded_notional = 0.0
@@ -554,9 +626,10 @@ class MainnetShadowRunner:
                     target_notional = float(target_w[j]) * state.equity
                     target_qty = target_notional / px
                     prev_qty = state.positions.get(sym, 0.0)
+                    is_full_close = abs(target_qty) == 0.0 and abs(prev_qty) > 0.0
                     delta_qty = target_qty - prev_qty
                     notional_delta = abs(delta_qty) * px
-                    if notional_delta >= 10.0:
+                    if is_full_close or notional_delta >= self.min_order_notional_usd:
                         half_spread = half_spreads_bps.get(sym, self.venue_cfg.slippage_bps)
                         fill_cost_bps = self.venue_cfg.taker_fee_bps + half_spread
                         fill_cost = notional_delta * (fill_cost_bps / 10_000.0)
@@ -576,9 +649,12 @@ class MainnetShadowRunner:
                                 "taker_fee_bps": self.venue_cfg.taker_fee_bps,
                                 "half_spread_bps": half_spread,
                                 "cost_usd": fill_cost,
+                                "reason": "funding_guard"
+                                if (is_full_close and sym in funding_blocked_syms)
+                                else "rebalance",
                             },
                         )
-                    if abs(target_qty) * px >= 1.0:
+                    if abs(target_qty) * px >= self.min_order_notional_usd:
                         new_positions[sym] = target_qty
 
                 # Preserve any held symbol absent from the panel snapshot altogether
@@ -592,6 +668,46 @@ class MainnetShadowRunner:
                 state.total_cost_usd += exec_cost_usd
                 turnover_frac = traded_notional / max(start_equity, 1e-9)
                 rebalanced = True
+                self._export_expected_positions(state)
+
+        # Emergency pre-settlement flatten on non-rebalance bars if live funding/basis trips guard
+        if not rebalanced and funding_blocked_syms:
+            blocked_held = [
+                sym for sym in list(state.positions.keys())
+                if sym in funding_blocked_syms and abs(state.positions[sym]) > 0 and sym in cur_close_map
+            ]
+            if blocked_held:
+                traded_notional = 0.0
+                for sym in blocked_held:
+                    prev_qty = state.positions.pop(sym)
+                    px = cur_close_map[sym]
+                    delta_qty = -prev_qty
+                    notional_delta = abs(delta_qty) * px
+                    half_spread = half_spreads_bps.get(sym, self.venue_cfg.slippage_bps)
+                    fill_cost_bps = self.venue_cfg.taker_fee_bps + half_spread
+                    fill_cost = notional_delta * (fill_cost_bps / 10_000.0)
+                    exec_cost_usd += fill_cost
+                    traded_notional += notional_delta
+                    state.realized_slippage_bps.append(float(half_spread))
+                    self._append_jsonl(
+                        self.fills_path,
+                        {
+                            "bar_ts_ms": latest_ts,
+                            "bar_iso": bar_iso,
+                            "symbol": sym,
+                            "side": "BUY" if delta_qty > 0 else "SELL",
+                            "delta_qty": delta_qty,
+                            "price": px,
+                            "notional_usd": notional_delta,
+                            "taker_fee_bps": self.venue_cfg.taker_fee_bps,
+                            "half_spread_bps": half_spread,
+                            "cost_usd": fill_cost,
+                            "reason": "funding_guard",
+                        },
+                    )
+                state.equity = max(0.0, state.equity - exec_cost_usd)
+                state.total_cost_usd += exec_cost_usd
+                turnover_frac += traded_notional / max(start_equity, 1e-9)
                 self._export_expected_positions(state)
 
         bar_ret = (state.equity / start_equity - 1.0) if start_equity > 0 else 0.0
